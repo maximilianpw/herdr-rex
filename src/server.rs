@@ -43,6 +43,10 @@ pub struct Servers {
     default: Option<String>,
 }
 
+fn is_socket(path: &str) -> bool {
+    fs::metadata(path).is_ok_and(|info| info.file_type().is_socket())
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -67,21 +71,28 @@ impl Servers {
             Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
             result => result.with_context(|| format!("read {}", path.display()))?,
         };
-        let local = env::var("REX_SERVER")
-            .ok()
-            .or_else(|| {
+        let local = match env::var("REX_SERVER") {
+            Ok(value) => Some(Server::parse(&value)?).filter(|server| match server {
+                Server::Unix(path) => is_socket(path),
+                Server::Tcp { .. } => true,
+            }),
+            // Rex for Mac puts its socket under Application Support.
+            Err(_) => [
                 env::var("XDG_RUNTIME_DIR")
                     .ok()
-                    .map(|dir| format!("{dir}/rex/server.sock"))
-            })
-            .map(|value| Server::parse(&value))
-            .transpose()?
-            .filter(|server| match server {
-                Server::Unix(path) => {
-                    fs::metadata(path).is_ok_and(|info| info.file_type().is_socket())
-                }
-                Server::Tcp { .. } => true,
-            });
+                    .map(|dir| format!("{dir}/rex/server.sock")),
+                env::home_dir().map(|home| {
+                    format!(
+                        "{}/Library/Application Support/rex/server.sock",
+                        home.display()
+                    )
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|path| is_socket(path))
+            .map(Server::Unix),
+        };
         Self::parse(&text, local).with_context(|| format!("parse {}", path.display()))
     }
 
@@ -115,8 +126,7 @@ impl Servers {
             });
         }
         ensure!(
-            !valid_name(value)
-                || fs::metadata(value).is_ok_and(|info| info.file_type().is_socket()),
+            !valid_name(value) || is_socket(value),
             "unknown Rex server: {value}"
         );
         let server = Server::parse(value)?;
@@ -158,6 +168,22 @@ impl Servers {
     }
 }
 
+fn percent_decode(text: &str) -> Result<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%' {
+            let hex = tail.get(..2).context("truncated percent escape")?;
+            bytes.push(u8::from_str_radix(std::str::from_utf8(hex)?, 16)?);
+            rest = &tail[2..];
+        } else {
+            bytes.push(byte);
+            rest = tail;
+        }
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
 impl Server {
     pub fn parse(value: &str) -> Result<Self> {
         ensure!(
@@ -177,7 +203,14 @@ impl Server {
             );
             return Ok(Self::Tcp { authority, tls });
         }
-        let path = value.strip_prefix("unix://").unwrap_or(value);
+        let decoded;
+        let path = match value.strip_prefix("unix://") {
+            Some(url) => {
+                decoded = percent_decode(url)?;
+                &decoded
+            }
+            None => value,
+        };
         ensure!(
             !path.is_empty() && !path.contains("://"),
             "expected a Unix socket path or HTTP(S) server"
@@ -291,6 +324,13 @@ mod tests {
             Server::parse("unix:///chosen").unwrap().address(),
             "/chosen"
         );
+        assert_eq!(
+            Server::parse("unix:///Users/me/Library/Application%20Support/rex/server.sock")
+                .unwrap()
+                .address(),
+            "/Users/me/Library/Application Support/rex/server.sock"
+        );
+        assert!(Server::parse("unix:///bad%2").is_err());
         for value in ["https://example.org", "https://[::1]:8443", "/tmp/rex.sock"] {
             assert_eq!(Server::parse(value).unwrap().address(), value);
         }

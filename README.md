@@ -26,8 +26,10 @@ make sure those tools are on Herdr's `PATH`. Nix supplies the build tools.
 
 ## Connect
 
-The client discovers the running socket at `$XDG_RUNTIME_DIR/rex/server.sock`
-as `local`. `REX_SERVER` overrides that address. It doesn't start a server.
+The client discovers the running socket as `local`: Rex's
+`$XDG_RUNTIME_DIR/rex/server.sock` on Linux, or
+`~/Library/Application Support/rex/server.sock` for Rex for Mac. `REX_SERVER`
+overrides that address. It doesn't start a server.
 
 To name servers, create `${XDG_CONFIG_HOME:-~/.config}/herdr-rex/config.toml`.
 When Herdr sets `HERDR_PLUGIN_CONFIG_DIR`, the plugin reads
@@ -65,6 +67,19 @@ Use a socket path, `unix:///path/to/socket`,
 `http://host:port` (plain WebSocket), or `https://host[:port]` (TLS with WebPKI
 roots). Rex decides who can connect, including Tailscale peer identity. There
 is no token or pairing flow. Only use plain HTTP over a trusted, protected link.
+
+### With Herdr machines
+
+Herdr can show workspaces from other machines through
+[saved SSH machines](https://herdr.dev/docs/connecting-machines/). Install
+`herdr-rex` on each machine that runs Rex and add the machine to your local
+Herdr with `herdr machine add HOST`. When you select that machine, Herdr
+runs the custom commands its server advertises, so a `herdr-rex pick` binding
+in that machine's Herdr config opens its own Rex sessions through the local
+socket. The panes stream to
+you over Herdr's SSH connection, and no Rex port has to be reachable from your
+client. From a script, target that server with
+`ssh HOST herdr-rex open SESSION`.
 
 ## Commands
 
