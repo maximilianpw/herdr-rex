@@ -1,0 +1,56 @@
+id = "herdr-rex"
+name = "Herdr Rex"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Open Rex terminal sessions as Herdr workspaces"
+platforms = ["linux", "macos"]
+
+[[build]]
+command = ["cargo", "build", "--release", "--locked"]
+
+[[panes]]
+id = "pick"
+title = "Pick a Rex session"
+placement = "popup"
+width = "80%"
+command = ["./target/release/herdr-rex", "pick"]
+
+[[actions]]
+id = "open"
+title = "Open a Rex session"
+command = ["sh", "-c", 'exec "${HERDR_BIN_PATH:-herdr}" plugin pane open --plugin herdr-rex --entrypoint pick']
+
+[[actions]]
+id = "new"
+title = "New Rex session"
+command = ["./target/release/herdr-rex", "new"]
+
+[[actions]]
+id = "split-right"
+title = "Split Rex pane right"
+contexts = ["pane"]
+command = ["./target/release/herdr-rex", "split", "--direction", "right"]
+
+[[actions]]
+id = "split-down"
+title = "Split Rex pane down"
+contexts = ["pane"]
+command = ["./target/release/herdr-rex", "split", "--direction", "down"]
+
+[[actions]]
+id = "new-window"
+title = "New Rex window"
+contexts = ["pane"]
+command = ["./target/release/herdr-rex", "new-window"]
+
+[[actions]]
+id = "sync"
+title = "Sync Rex session"
+contexts = ["pane"]
+command = ["./target/release/herdr-rex", "sync"]
+
+[[actions]]
+id = "close"
+title = "Close Rex block"
+contexts = ["pane"]
+command = ["./target/release/herdr-rex", "close"]

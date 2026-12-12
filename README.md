@@ -1,0 +1,187 @@
+# herdr-rex
+
+Use [Herdr](https://herdr.dev) as a terminal client for Superlogical's Rex on
+Linux and macOS. Open a Rex session as a workspace: each window becomes a tab,
+and each tiled block runs in its own pane. The programs keep running on the Rex
+server when you detach.
+
+## Install
+
+You need a running Rex server (tested with Rex 1.0.1, API revision 31) and
+Herdr 0.9.5 or later for workspace commands. `sessions` and standalone `attach`
+also work outside Herdr. Install `fzf` for fuzzy selection; without it the
+picker asks for a number.
+
+Choose one installation method:
+
+- **Herdr plugin** — `herdr plugin install maximilianpw/herdr-rex`. This builds
+  the binary in the plugin directory and registers seven actions. It doesn't put
+  `herdr-rex` on your shell's `PATH`.
+- **Nix** — `nix profile install github:maximilianpw/herdr-rex` with flakes enabled.
+- **Cargo** — `cargo install --locked --git https://github.com/maximilianpw/herdr-rex`.
+
+Plugin and Cargo builds need a current Rust toolchain with Cargo, Zig **0.16**,
+a C toolchain and Git. The plugin runs `cargo build --release --locked`;
+make sure those tools are on Herdr's `PATH`. Nix supplies the build tools.
+
+## Connect
+
+The client discovers the running socket at `$XDG_RUNTIME_DIR/rex/server.sock`
+as `local`. `REX_SERVER` overrides that address. It doesn't start a server.
+
+To name servers, create `${XDG_CONFIG_HOME:-~/.config}/herdr-rex/config.toml`.
+When Herdr sets `HERDR_PLUGIN_CONFIG_DIR`, the plugin reads
+`$HERDR_PLUGIN_CONFIG_DIR/config.toml` instead. For example, use a plain HTTP
+listener on a trusted tailnet and a Mac with Rex's built-in Tailscale HTTPS:
+
+```toml
+default = "home"
+
+[servers]
+home = "http://home-server:7297"
+mac = "https://mac-rex.example.ts.net"
+```
+
+Names use ASCII letters, digits, `_` and `-`. `default` is optional and must
+name a configured server. Unknown keys are errors. `--server` accepts a name
+or address before or after the subcommand and overrides `HERDR_REX_SERVER`.
+
+```sh
+herdr-rex sessions                 # list all servers
+herdr-rex open work --server mac   # workspace: mac: work
+HERDR_REX_SERVER=home herdr-rex pick
+```
+
+Without a selection, `sessions` and `pick` query all configured servers and
+`local` concurrently. Each server has five seconds to respond. Failures warn
+on stderr without hiding other results. The picker also offers a new session
+on each reachable server. `sessions --json` includes the server name in `server`.
+
+`new`, `open SESSION` and `attach` use `default`, then the sole configured
+server, then `local`. If none applies, choose with `--server`. Workspace labels
+include the server name except for `local`.
+
+Use a socket path, `unix:///path/to/socket`,
+`http://host:port` (plain WebSocket), or `https://host[:port]` (TLS with WebPKI
+roots). Rex decides who can connect, including Tailscale peer identity. There
+is no token or pairing flow. Only use plain HTTP over a trusted, protected link.
+
+## Commands
+
+```sh
+herdr-rex sessions --json
+herdr-rex open                  # pick a session, just like `herdr-rex pick`
+herdr-rex open work             # label or session ID
+herdr-rex new --label work --cwd /srv/project
+herdr-rex attach --session work --block logs
+```
+
+`--cwd` is a directory on the Rex host. With only `--session`, `attach` shows
+the focused block of the active window. It normally claims the block and
+resizes it to your terminal; `--no-own` skips the claim. **Ctrl-]** detaches
+without ending the program. Change it with `--detach-key ctrl-x` or a single
+ASCII character.
+
+Use `split --direction right` (the default), `split --direction down`,
+`new-window`, `sync` and `close` from Herdr bindings, not inside the remote shell.
+They read the Rex server, session and block from the Herdr pane selected by
+`--pane ID`, `HERDR_ACTIVE_PANE_ID` or `HERDR_PANE_ID`, in that order. An
+explicit `--server` must match that pane. **`close` ends the Rex program**;
+detaching or closing just the Herdr pane does not.
+
+After changing a session in another client, run `sync` from a mirrored pane
+or reopen the session. Both add missing windows, close obsolete mirrored tabs
+and rebuild tabs whose tiled block IDs changed. Unchanged tabs keep their
+running attachments. Focus returns to Rex's active window.
+
+## Herdr bindings
+
+Add the bindings you want to Herdr's `config.toml`. These examples use the plugin:
+
+```toml
+[[keys.command]]
+key = "prefix+alt+o"
+type = "plugin_action"
+command = "herdr-rex.open"
+
+[[keys.command]]
+key = "prefix+alt+n"
+type = "plugin_action"
+command = "herdr-rex.new"
+
+[[keys.command]]
+key = "prefix+alt+l"
+type = "plugin_action"
+command = "herdr-rex.split-right"
+
+[[keys.command]]
+key = "prefix+alt+j"
+type = "plugin_action"
+command = "herdr-rex.split-down"
+
+[[keys.command]]
+key = "prefix+alt+t"
+type = "plugin_action"
+command = "herdr-rex.new-window"
+
+[[keys.command]]
+key = "prefix+alt+s"
+type = "plugin_action"
+command = "herdr-rex.sync"
+
+[[keys.command]]
+key = "prefix+alt+x"
+type = "plugin_action"
+command = "herdr-rex.close"
+```
+
+For a Nix or Cargo install, use shell commands instead. The picker needs a
+popup because `shell` commands run in the background. Use an absolute binary
+path if Herdr doesn't inherit your `PATH`.
+
+```toml
+[[keys.command]]
+key = "prefix+alt+o"
+type = "popup"
+command = "herdr-rex pick"
+
+[[keys.command]]
+key = "prefix+alt+l"
+type = "shell"
+command = "herdr-rex split --direction right"
+
+[[keys.command]]
+key = "prefix+alt+j"
+type = "shell"
+command = "herdr-rex split --direction down"
+
+[[keys.command]]
+key = "prefix+alt+s"
+type = "shell"
+command = "herdr-rex sync"
+```
+
+Use the same `shell` form for `herdr-rex new`, `herdr-rex new-window`,
+`herdr-rex close` or `herdr-rex open work`.
+
+## Limits
+
+- Sync is manual. Changing only split ratios or layout without changing the
+  set of blocks in a tab doesn't trigger a rebuild.
+- Only terminal blocks are supported. Floating layers and detached blocks are
+  reported and skipped. A session needs at least one tiled block.
+- A dropped terminal stream can resume while the control connection stays live.
+  A lost control connection requires a new attachment.
+
+## Development
+
+`nix build` produces `result/bin/herdr-rex`. Run `nix develop` for the Rust and
+Zig tools, then `cargo test`, `cargo fmt --check` and
+`cargo clippy --all-targets -- -D warnings`.
+
+On Linux, `scripts/smoke.sh` exercises the release binary with temporary Rex
+and Herdr servers, including a loopback-only TCP listener and HTTP proxy. It needs
+`setsid` and `rex` on `PATH` (or set `REX_BIN`). Set `HERDR_BIN` to select a
+Herdr binary; otherwise the script uses `herdr` on `PATH` or builds v0.9.5 with Nix.
+
+Licensed under [Apache-2.0](LICENSE).
