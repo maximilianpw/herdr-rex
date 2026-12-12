@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -11,10 +13,38 @@ use crate::{
 const CONTROL: &str = "rex.control.v1";
 pub const TERMINAL: &str = "rex.data.terminal.v1";
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum SessionChange {
+    Reconcile,
+    Destroy,
+}
+
+pub fn session_change(message: &Value) -> Option<(&str, SessionChange)> {
+    let event = &message["payload"];
+    let payload = &event["payload"];
+    match event["type"].as_str()? {
+        "session_created" => Some((
+            payload["session"]["session_id"].as_str()?,
+            SessionChange::Reconcile,
+        )),
+        "session_destroyed" => Some((payload["session_id"].as_str()?, SessionChange::Destroy)),
+        "session_event" => match payload["event"]["type"].as_str()? {
+            "session_view_changed"
+            | "window_created"
+            | "window_closed"
+            | "block_created"
+            | "block_closed" => Some((payload["session_id"].as_str()?, SessionChange::Reconcile)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub struct Control {
     pub server: Server,
     socket: Socket,
     id: u64,
+    events: VecDeque<Value>,
 }
 
 impl Control {
@@ -24,6 +54,7 @@ impl Control {
             server,
             socket,
             id: 0,
+            events: VecDeque::new(),
         };
         control
             .send(
@@ -44,7 +75,19 @@ impl Control {
         Ok(())
     }
 
-    pub async fn read(&mut self) -> Result<Value> {
+    pub async fn event(&mut self) -> Result<Value> {
+        if let Some(message) = self.events.pop_front() {
+            return Ok(message);
+        }
+        loop {
+            let message = self.read().await?;
+            if message["type"] == "event" {
+                return Ok(message);
+            }
+        }
+    }
+
+    async fn read(&mut self) -> Result<Value> {
         loop {
             match self
                 .socket
@@ -66,9 +109,18 @@ impl Control {
             .await?;
         loop {
             let mut response = self.read().await?;
-            if response["type"] == "response" && response["id"] == id {
+            if response["type"] == "event" {
+                self.events.push_back(response);
+            } else if response["type"] == "response" && response["id"] == id {
                 if let Some(message) = response["error"]["message"].as_str() {
                     bail!("{method}: {message}");
+                }
+                if method == "session.attach_all" {
+                    let seq = response["seq"]
+                        .as_u64()
+                        .context("missing snapshot sequence")?;
+                    self.events
+                        .retain(|event| event["seq"].as_u64() > Some(seq));
                 }
                 return Ok(response["payload"].take());
             }
@@ -116,6 +168,10 @@ impl Control {
             .and_then(|entry| entry["label"].as_str())
             .map(str::to_owned);
         Ok(Block {
+            client: attached["client_id"]
+                .as_str()
+                .context("missing client ID")?
+                .into(),
             session: session.to_owned(),
             block,
             label,
@@ -128,6 +184,7 @@ impl Control {
 }
 
 pub struct Block {
+    pub client: String,
     pub session: String,
     pub block: String,
     pub label: Option<String>,
@@ -138,11 +195,11 @@ pub fn array(value: &Value) -> &[Value] {
 }
 
 impl Block {
-    pub fn closed_by(&self, message: &Value) -> bool {
+    pub fn event<'a>(&self, message: &'a Value) -> Option<&'a Value> {
         let payload = &message["payload"]["payload"];
-        payload["session_id"] == self.session
-            && payload["event"]["type"] == "block_closed"
-            && payload["event"]["payload"]["block_id"] == self.block
+        (payload["session_id"] == self.session
+            && payload["event"]["payload"]["block_id"] == self.block)
+            .then_some(&payload["event"])
     }
 
     pub fn claim(&self) -> Value {
@@ -185,6 +242,39 @@ fn focused_block(view: &Value) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_session_lifecycle_and_nested_layout_events() {
+        use SessionChange::*;
+        let created = json!({"payload":{"type":"session_created","payload":{"session":{"session_id":"work"}}}});
+        let destroyed =
+            json!({"payload":{"type":"session_destroyed","payload":{"session_id":"work"}}});
+        assert_eq!(session_change(&created), Some(("work", Reconcile)));
+        assert_eq!(session_change(&destroyed), Some(("work", Destroy)));
+        let nested = |kind| json!({"payload":{"type":"session_event","payload":{"session_id":"work","event":{"type":kind}}}});
+        for kind in [
+            "session_view_changed",
+            "window_created",
+            "window_closed",
+            "block_created",
+            "block_closed",
+        ] {
+            assert_eq!(session_change(&nested(kind)), Some(("work", Reconcile)));
+        }
+        for kind in [
+            "client_connected",
+            "active_window_changed",
+            "block_owner_changed",
+            "block_event",
+            "unknown",
+        ] {
+            assert_eq!(session_change(&nested(kind)), None);
+        }
+        assert_eq!(
+            session_change(&json!({"payload":{"type":"session_moved"}})),
+            None
+        );
+    }
 
     #[test]
     fn resolve_labels_ids_and_defaults() {

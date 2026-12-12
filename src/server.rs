@@ -55,7 +55,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Servers {
-    pub fn load() -> Result<Self> {
+    pub fn load(wait_for_local: bool) -> Result<Self> {
         let dir = env::var_os("HERDR_PLUGIN_CONFIG_DIR")
             .map(PathBuf::from)
             .or_else(|| {
@@ -73,25 +73,29 @@ impl Servers {
         };
         let local = match env::var("REX_SERVER") {
             Ok(value) => Some(Server::parse(&value)?).filter(|server| match server {
-                Server::Unix(path) => is_socket(path),
+                Server::Unix(path) => wait_for_local || is_socket(path),
                 Server::Tcp { .. } => true,
             }),
             // Rex for Mac puts its socket under Application Support.
-            Err(_) => [
-                env::var("XDG_RUNTIME_DIR")
-                    .ok()
-                    .map(|dir| format!("{dir}/rex/server.sock")),
-                env::home_dir().map(|home| {
-                    format!(
-                        "{}/Library/Application Support/rex/server.sock",
-                        home.display()
-                    )
-                }),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|path| is_socket(path))
-            .map(Server::Unix),
+            Err(_) => {
+                let paths = [
+                    env::var("XDG_RUNTIME_DIR")
+                        .ok()
+                        .map(|dir| format!("{dir}/rex/server.sock")),
+                    env::home_dir().map(|home| {
+                        format!(
+                            "{}/Library/Application Support/rex/server.sock",
+                            home.display()
+                        )
+                    }),
+                ];
+                let mut candidates = paths.into_iter().flatten();
+                candidates
+                    .clone()
+                    .find(|path| is_socket(path))
+                    .or_else(|| candidates.next().filter(|_| wait_for_local))
+                    .map(Server::Unix)
+            }
         };
         Self::parse(&text, local).with_context(|| format!("parse {}", path.display()))
     }

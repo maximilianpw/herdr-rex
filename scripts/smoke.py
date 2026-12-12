@@ -88,7 +88,7 @@ termios.tcsetwinsize(slave, (27, 93))
 saved = termios.tcgetattr(slave)
 output = bytearray()
 client = subprocess.Popen(
-    [binary, "attach", "--session", "counter", "--server", proxy_path],
+    [binary, "attach", "--own", "--session", "counter", "--server", proxy_path],
     stdin=slave, stdout=slave, stderr=slave,
 )
 
@@ -136,17 +136,18 @@ input()
     assert tcp.startswith("127.0.0.1:")
     output.clear()
     client = subprocess.Popen(
-        [binary, "--server", "http://" + tcp, "attach", "--session", "keyboard"],
+        [binary, "--server", "http://" + tcp, "attach", "--no-own", "--session", "keyboard"],
         stdin=slave, stdout=slave, stderr=slave,
     )
     wait_for(lambda: seen(b"keyboard-ready"), "keyboard program attached")
     os.write(master, b"\r")
     wait_for(lambda: seen(b"\x1b[>3u"), "kitty keyboard mode enabled live")
+    assert json.loads(rex("block", "call", "size", "-s", "keyboard"))["owner"] is None
     assert termios.tcgetattr(slave) != saved
     os.write(master, b"\x1b[93;5u")
     assert client.wait(timeout=4) == 0
     assert termios.tcgetattr(slave) == saved
-    print("PASS: TCP attach, kitty keyboard detach and tty restore")
+    print("PASS: TCP attach, --no-own, kitty keyboard detach and tty restore")
 except Exception:
     print(f"PTY output: {output[-1500:]!r}", file=sys.stderr)
     raise
@@ -285,7 +286,7 @@ def mirror_tabs():
 before = panes()
 old_tabs = mirror_tabs()
 shell = {"block": {"flavor": "com.superlogical.terminal.shell"}}
-added = api("session.new_split", anchor_id=left, direction="horizontal", side="after",
+added = api("session.new_split", anchor_id=left, direction="horizontal", side="before",
             ratio=0.6, layout=shell, focus=True)["block_ids"][0]
 extra = api("session.new_window", layout=shell, label="External")
 external = extra["block_ids"][0]
@@ -360,3 +361,82 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), HttpProxy) as proxy_serve
     assert len(partial.stderr.splitlines()) == 1 and "warning: away:" in partial.stderr, partial.stderr
     assert {row["server"] for row in json.loads(partial.stdout)} == {"local"}
     print("PASS: one warning for an unreachable server, healthy server still lists")
+
+
+def create_session(label):
+    params = {"label": label, "initial_windows": [{"layout": shell}]}
+    return json.loads(rex("api", "call", "session.create", json.dumps(params)))
+
+
+def watched_workspaces():
+    return [item for item in snapshot()["workspaces"] if item.get("tokens", {}).get("rex_session") == session]
+
+
+def owner():
+    return json.loads(rex("block", "call", "size", "-b", root_block))["owner"]
+
+
+config.write_text("")
+rex("server", "stop")
+wait_for(lambda: not Path(server_path).exists(), "missing socket at watch startup")
+focused = herdr("workspace", "create", "--label", "focus-check", "--focus")["workspace"]["workspace_id"]
+watch = subprocess.Popen([binary, "watch"])
+try:
+    time.sleep(0.35)
+    assert watch.poll() is None and not Path(server_path).exists()
+    rex("server", "start")
+    wait_for(lambda: any(item["label"] == "keyboard" for item in snapshot()["workspaces"]), "startup reconcile")
+    created = create_session("watched")
+    session = created["session_id"]
+    root_block, = created["initial_windows"][0]["block_ids"]
+    wait_for(lambda: root_block in panes(), "new session mirrored")
+    workspace, = watched_workspaces()
+    assert workspace["label"] == "watched" and snapshot()["focused_workspace_id"] == focused
+    root_pane = panes()[root_block]
+    first_tab, = mirror_tabs()
+    rex("send", "-b", root_block, "echo watch-ready\r")
+    check_output(root_block, "watch-ready")
+    assert owner() is None
+    herdr("pane", "send-text", root_pane, "echo first-input")
+    wait_for(owner, "first input claims size ownership")
+    first_owner = owner()
+    master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (26, 91))
+    other = subprocess.Popen([binary, "attach", "--own", "--block", root_block], stdin=slave, stdout=slave, stderr=slave)
+    try:
+        wait_for(lambda: owner() not in (first_owner, None), "another client takes ownership")
+        herdr("pane", "send-keys", root_pane, "Enter")
+        wait_for(lambda: owner() == first_owner, "input reclaims size ownership")
+    finally:
+        other.terminate()
+        other.wait(timeout=5)
+        os.close(master)
+        os.close(slave)
+    print("PASS: watch startup and creation without focus, size ownership on input and after takeover")
+
+    sibling = api("session.new_split", anchor_id=root_block, direction="vertical", side="after",
+                  ratio=0.6, layout=shell)["block_ids"][0]
+    wait_for(lambda: set(panes()) == {root_block, sibling}, "incremental split")
+    assert panes()[root_block] == root_pane and mirror_tabs() == [first_tab]
+    assert herdr("pane", "get", panes()[sibling])["pane"]["tab_id"] == first_tab
+    new_block = api("session.new_window", layout=shell)["block_ids"][0]
+    wait_for(lambda: new_block in panes() and len(mirror_tabs()) == 2, "watched window")
+    assert snapshot()["focused_workspace_id"] == focused
+    api("block.close", block_id=sibling)
+    wait_for(lambda: sibling not in panes(), "watched block closed")
+    assert panes()[root_block] == root_pane
+    api("session.destroy", undoable=True)
+    wait_for(lambda: not watched_workspaces(), "watched session destroyed")
+    print("PASS: watch preserves pane ID on split, adds a tab, removes closed pane and destroyed workspace")
+
+    rex("server", "stop")
+    wait_for(lambda: not Path(server_path).exists(), "Rex socket removed")
+    rex("server", "start")
+    session = create_session("after-restart")["session_id"]
+    wait_for(lambda: len(panes()) == 1, "watch reconnect and full reconcile")
+    wait_for(lambda: any(item["label"] == "mirror" for item in snapshot()["workspaces"]), "restore original mirror")
+    assert len(watched_workspaces()) == 1
+finally:
+    watch.terminate()
+    assert watch.wait(timeout=5) == 0
+print("PASS: watch reconnects after Rex restart and exits cleanly on SIGTERM")

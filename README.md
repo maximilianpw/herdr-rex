@@ -81,6 +81,66 @@ you over Herdr's SSH connection, and no Rex port has to be reachable from your
 client. From a script, target that server with
 `ssh HOST herdr-rex open SESSION`.
 
+## Watch
+
+Run `herdr-rex watch --server local` on each Rex machine to keep its Herdr
+workspaces up to date without switching focus. Without `--server`, `watch`
+selects one server just like `new`. Run only one watcher per server pair.
+It mirrors existing sessions at startup, follows session, window and block
+changes, and reconciles again after reconnecting. It waits for both servers;
+it never starts them. Stop it with Ctrl-C or SIGTERM.
+
+Closing a mirrored workspace or tab in Herdr doesn't opt it out. It comes back
+on the next change to that Rex session or when the watcher restarts. Destroying
+the Rex session closes its entire mirrored workspace, so keep unrelated work
+in a separate workspace.
+
+Herdr 0.9.5 plugin startup hooks are for one-shot commands. Use a user service
+for `watch` instead. Adjust both binary paths below, and set `HERDR_SESSION`
+in the service environment if you use a named Herdr server.
+
+### Linux (systemd)
+
+Save as `~/.config/systemd/user/herdr-rex.service`, then run
+`systemctl --user daemon-reload` and `systemctl --user enable --now herdr-rex`.
+
+```ini
+[Unit]
+Description=Mirror local Rex sessions in Herdr
+
+[Service]
+Environment=HERDR_BIN_PATH=%h/.local/bin/herdr
+ExecStart=%h/.local/bin/herdr-rex watch --server local
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+### macOS (launchd)
+
+Save as `~/Library/LaunchAgents/local.herdr-rex.plist`, then run
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.herdr-rex.plist`.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.herdr-rex</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/herdr-rex</string>
+    <string>watch</string><string>--server</string><string>local</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>HERDR_BIN_PATH</key><string>/usr/local/bin/herdr</string></dict>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>
+```
+
 ## Commands
 
 ```sh
@@ -92,8 +152,13 @@ herdr-rex attach --session work --block logs
 ```
 
 `--cwd` is a directory on the Rex host. With only `--session`, `attach` shows
-the focused block of the active window. It normally claims the block and
-resizes it to your terminal; `--no-own` skips the claim. **Ctrl-]** detaches
+the focused block of the active window. `attach` always asks Rex for its
+terminal's size. Rex applies that at once when no client owns the block, and
+otherwise keeps the owner's size, so viewing a block another client owns
+doesn't resize it. Your first input claims ownership and resizes the block to
+your terminal; if another client takes over, your next input reclaims it.
+Mirrored panes use this default too. Use `--own` to claim immediately or
+`--no-own` to never claim. **Ctrl-]** detaches
 without ending the program. Change it with `--detach-key ctrl-x` or a single
 ASCII character.
 
@@ -104,10 +169,10 @@ They read the Rex server, session and block from the Herdr pane selected by
 explicit `--server` must match that pane. **`close` ends the Rex program**;
 detaching or closing just the Herdr pane does not.
 
-After changing a session in another client, run `sync` from a mirrored pane
-or reopen the session. Both add missing windows, close obsolete mirrored tabs
-and rebuild tabs whose tiled block IDs changed. Unchanged tabs keep their
-running attachments. Focus returns to Rex's active window.
+For a manual refresh, run `sync` from a mirrored pane or reopen the session.
+Both use the same reconciliation as `watch`, but return focus to Rex's active
+window. New right and down splits keep existing panes running. A split to the
+left or above, a missing anchor, or a stale pane can require rebuilding that tab.
 
 ## Herdr bindings
 
@@ -181,12 +246,13 @@ Use the same `shell` form for `herdr-rex new`, `herdr-rex new-window`,
 
 ## Limits
 
-- Sync is manual. Changing only split ratios or layout without changing the
+- Changing only split ratios or layout without changing the
   set of blocks in a tab doesn't trigger a rebuild.
 - Only terminal blocks are supported. Floating layers and detached blocks are
-  reported and skipped. A session needs at least one tiled block.
+  skipped. A session needs at least one tiled block to appear in Herdr.
 - A dropped terminal stream can resume while the control connection stays live.
-  A lost control connection requires a new attachment.
+  A lost control connection requires a new attachment. `watch` recreates
+  missing panes when it reconnects.
 
 ## Development
 

@@ -122,7 +122,7 @@ pub fn split(pane: &str, direction: &str, ratio: f64, focus: bool) -> Result<Str
     Ok(field(&result["pane"], "pane_id")?.into())
 }
 
-pub fn tab(workspace: &str, label: &str) -> Result<Value> {
+pub fn tab(workspace: &str, label: &str, focus: bool) -> Result<Value> {
     call(&[
         "tab",
         "create",
@@ -130,25 +130,28 @@ pub fn tab(workspace: &str, label: &str) -> Result<Value> {
         workspace,
         "--label",
         label,
-        "--focus",
+        if focus { "--focus" } else { "--no-focus" },
     ])
 }
+
+pub type Panes = BTreeMap<String, String>;
 
 pub fn mirrored_tabs(
     workspace: &str,
     server: &str,
     session: &str,
-) -> Result<BTreeMap<String, BTreeSet<String>>> {
+) -> Result<BTreeMap<String, Panes>> {
     let result = call(&["pane", "list", "--workspace", workspace])?;
-    let mut tabs = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut tabs = BTreeMap::<String, Panes>::new();
     let mut unrelated = BTreeSet::new();
     for pane in array(&result["panes"]) {
         let tab = field(pane, "tab_id")?;
         let tokens = &pane["tokens"];
         if tokens["rex_server"] == server && tokens["rex_session"] == session {
-            tabs.entry(tab.into())
-                .or_default()
-                .insert(field(tokens, "rex_block")?.into());
+            tabs.entry(tab.into()).or_default().insert(
+                field(tokens, "rex_block")?.into(),
+                field(pane, "pane_id")?.into(),
+            );
         } else {
             unrelated.insert(tab);
         }

@@ -48,6 +48,8 @@ enum Command {
     },
     #[command(about = "Mirror a session in Herdr, or pick one interactively")]
     Open { session: Option<String> },
+    #[command(about = "Keep a Rex server's sessions mirrored in Herdr without focusing them")]
+    Watch,
     #[command(about = "Create and open a Rex shell session")]
     New {
         #[arg(long)]
@@ -93,7 +95,13 @@ struct Attach {
     session: Option<String>,
     #[arg(long)]
     block: Option<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with = "no_own",
+        help = "Claim size ownership immediately instead of on first input"
+    )]
+    own: bool,
+    #[arg(long, help = "Never claim size ownership")]
     no_own: bool,
     #[arg(long, value_name="KEY", default_value="ctrl-]", value_parser=detach_key)]
     detach_key: DetachKey,
@@ -170,7 +178,26 @@ fn match_csi(params: &str, final_byte: u8, key: DetachKey) -> KeyAction {
     }
 }
 
-fn filter_input(input: &mut Vec<u8>, key: DetachKey) -> Result<(String, bool)> {
+#[derive(Default)]
+struct Input {
+    text: String,
+    user_input: bool,
+    detach: bool,
+}
+
+fn terminal_report(params: &str, final_byte: u8) -> bool {
+    match final_byte {
+        b'R' => params.contains(';'),
+        b'c' => params.starts_with(['?', '>']),
+        b'I' | b'O' => params.is_empty(),
+        b'u' => params.starts_with('?'),
+        b'y' => params.ends_with('$'),
+        b't' | b'n' => true,
+        _ => false,
+    }
+}
+
+fn filter_input(input: &mut Vec<u8>, key: DetachKey) -> Result<Input> {
     let text = match std::str::from_utf8(input) {
         Ok(text) => text,
         Err(error) if error.error_len().is_none() => {
@@ -178,7 +205,7 @@ fn filter_input(input: &mut Vec<u8>, key: DetachKey) -> Result<(String, bool)> {
         }
         Err(_) => bail!("Rex terminal.write requires UTF-8 input"),
     };
-    let mut output = String::new();
+    let mut output = Input::default();
     let mut rest = text;
     while let Some(character) = rest.chars().next() {
         let can_buffer = text.len() == input.len() && rest.len() < 8192;
@@ -196,28 +223,36 @@ fn filter_input(input: &mut Vec<u8>, key: DetachKey) -> Result<(String, bool)> {
             if let Some(&final_byte @ 0x40..=0x7e) = body.as_bytes().get(end) {
                 let (sequence, tail) = rest.split_at(end + 3);
                 match match_csi(&body[..end], final_byte, key) {
-                    KeyAction::Detach => return Ok((output, true)),
+                    KeyAction::Detach => {
+                        output.detach = true;
+                        break;
+                    }
                     KeyAction::Drop => (),
-                    KeyAction::Forward => output.push_str(sequence),
+                    KeyAction::Forward => {
+                        output.text.push_str(sequence);
+                        output.user_input |= !terminal_report(&body[..end], final_byte);
+                    }
                 }
                 rest = tail;
                 continue;
             }
         }
         if character == char::from(key.raw()) {
-            return Ok((output, true));
+            output.detach = true;
+            break;
         }
-        output.push(character);
+        output.user_input = true;
+        output.text.push(character);
         rest = &rest[character.len_utf8()..];
     }
     input.drain(..text.len() - rest.len());
-    Ok((output, false))
+    Ok(output)
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let Args { server, command } = Args::parse();
-    let servers = Servers::load()?;
+    let servers = Servers::load(matches!(command, Command::Watch))?;
     let selected = server.or_else(|| std::env::var("HERDR_REX_SERVER").ok());
     let selected = selected.as_deref();
     let active = |pane| {
@@ -245,6 +280,7 @@ async fn main() -> Result<()> {
             attach(Control::open(servers.single(selected)?.server).await?, args).await
         }
         Command::Sessions { json } => mirror::sessions(servers.listing(selected)?, json).await,
+        Command::Watch => mirror::watch(servers.single(selected)?).await,
         Command::New { label, cwd } => mirror::new(servers.single(selected)?, label, cwd).await,
         Command::Open {
             session: Some(session),
@@ -263,15 +299,16 @@ async fn attach(mut control: Control, args: Attach) -> Result<()> {
     let mut hangup = signal(SignalKind::hangup())?;
     let mut quit = signal(SignalKind::quit())?;
     let mut suspend = signal(SignalKind::from_raw(nix::libc::SIGTSTP))?;
+    let mut owned = false;
     let result = tokio::select! {
-        result = run(&args, &mut control, &block) => result,
+        result = run(&args, &mut control, &block, &mut owned) => result,
         _ = interrupt.recv() => Ok(None),
         _ = terminate.recv() => Ok(None),
         _ = hangup.recv() => Ok(None),
         _ = quit.recv() => Ok(None),
         _ = suspend.recv() => Ok(None),
     };
-    if !args.no_own {
+    if owned {
         let _ = timeout(
             Duration::from_secs(2),
             control.call("session.disown_block", block.claim()),
@@ -296,21 +333,45 @@ async fn resize(control: &mut Control, block: &Block, tty: &Tty) -> Result<(u16,
     Ok((columns, rows))
 }
 
-async fn run(args: &Attach, control: &mut Control, block: &Block) -> Result<Option<i64>> {
+async fn claim(
+    control: &mut Control,
+    block: &Block,
+    tty: &Tty,
+    owned: &mut bool,
+) -> Result<(u16, u16)> {
+    control.call("session.own_block", block.claim()).await?;
+    *owned = true;
+    resize(control, block, tty).await
+}
+
+async fn run(
+    args: &Attach,
+    control: &mut Control,
+    block: &Block,
+    owned: &mut bool,
+) -> Result<Option<i64>> {
     let mut winch = signal(SignalKind::window_change())?;
     let tty = Tty::raw().context("enter raw tty mode")?;
-    if !args.no_own {
-        control.call("session.own_block", block.claim()).await?;
-    }
-    let mut outer = resize(control, block, &tty).await?;
+    let mut outer = if args.own {
+        claim(control, block, &tty, owned).await?
+    } else {
+        resize(control, block, &tty).await?
+    };
     let mut data = Data::open(control, block).await?;
     let mut input = [0; 8192];
     let mut pending = Vec::new();
     let mut escape_deadline = Instant::now();
     let exit = loop {
-        let (text, detach) = tokio::select! {
-            event = control.read() => {
-                if block.closed_by(&event?) {break None;}
+        let forwarded = tokio::select! {
+            biased;
+            message = control.event() => {
+                if let Some(event) = block.event(&message?) {
+                    match event["type"].as_str() {
+                        Some("block_closed") => break None,
+                        Some("block_owner_changed") => *owned = event["payload"]["owner"] == block.client,
+                        _ => {}
+                    }
+                }
                 continue;
             }
             _ = winch.recv() => {
@@ -326,7 +387,7 @@ async fn run(args: &Attach, control: &mut Control, block: &Block) -> Result<Opti
             }
             _ = sleep_until(escape_deadline), if pending.starts_with(b"\x1b") => {
                 if args.detach_key.raw() == 0x1b {break None;}
-                (String::from_utf8(std::mem::take(&mut pending))?, false)
+                Input { text: String::from_utf8(std::mem::take(&mut pending))?, user_input: true, detach: false }
             }
             message = data.socket.next() => {
                 let code = match message {
@@ -345,15 +406,18 @@ async fn run(args: &Attach, control: &mut Control, block: &Block) -> Result<Opti
                 continue;
             }
         };
-        if !text.is_empty() {
+        if !forwarded.text.is_empty() {
+            if forwarded.user_input && !args.no_own && !*owned {
+                outer = claim(control, block, &tty, owned).await?;
+            }
             control
                 .call(
                     "com.superlogical.terminal.write",
-                    block.terminal(json!({"data":text})),
+                    block.terminal(json!({"data":forwarded.text})),
                 )
                 .await?;
         }
-        if detach {
+        if forwarded.detach {
             break None;
         }
     };
@@ -394,9 +458,9 @@ mod tests {
             let (left, right) = input.as_bytes().split_at(split);
             for chunk in [left, right] {
                 pending.extend_from_slice(chunk);
-                let (text, pressed) = filter_input(&mut pending, key).unwrap();
-                output.push_str(&text);
-                if pressed {
+                let forwarded = filter_input(&mut pending, key).unwrap();
+                output.push_str(&forwarded.text);
+                if forwarded.detach {
                     detached = true;
                     break;
                 }
@@ -408,6 +472,23 @@ mod tests {
             );
             assert!(detached || pending.is_empty());
         }
+    }
+
+    #[test]
+    fn terminal_replies_do_not_count_as_user_input() {
+        let key = detach_key("ctrl-]").unwrap();
+        let reports = b"\x1b[5;1R\x1b[?62;22c\x1b[I";
+        for split in 0..=reports.len() {
+            let mut pending = reports[..split].to_vec();
+            let first = filter_input(&mut pending, key).unwrap();
+            pending.extend_from_slice(&reports[split..]);
+            let second = filter_input(&mut pending, key).unwrap();
+            assert!(!first.user_input && !second.user_input);
+            assert_eq!((first.text + &second.text).as_bytes(), reports);
+        }
+        let mut mixed = reports.to_vec();
+        mixed.extend_from_slice(b"\x1b[A");
+        assert!(filter_input(&mut mixed, key).unwrap().user_input);
     }
 
     #[test]
