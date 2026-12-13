@@ -9,6 +9,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::{
     Attach,
     server::{Server, Socket},
+    terminal::Terminal,
     view::View,
 };
 
@@ -148,6 +149,60 @@ impl Control {
             .await?
             .map(|view| View::parse(session, view))
             .transpose()
+    }
+
+    pub async fn formatted_terminal(&mut self, block: &Block) -> Result<Terminal> {
+        let size = self
+            .call("com.superlogical.terminal.size", block.terminal(json!({})))
+            .await?;
+        let mut terminal = Terminal::blank(
+            serde_json::from_value(size["columns"].clone()).context("invalid Rex columns")?,
+            serde_json::from_value(size["rows"].clone()).context("invalid Rex rows")?,
+        )?;
+        const CHUNK: usize = 256 * 1024;
+        let args = json!({
+            "format":"vt", "trim":true, "max_bytes":CHUNK,
+            "extra_modes":true, "extra_cursor":true, "extra_keyboard":true,
+            "extra_kitty_keyboard":true, "extra_style":true, "extra_scrolling_region":true,
+            "extra_tabstops":true, "extra_hyperlink":true, "extra_charsets":true,
+            "extra_protection":true,
+        });
+        let frame = self
+            .call("com.superlogical.terminal.format", block.terminal(args))
+            .await?;
+        let content = field(&frame, "content")?;
+        terminal.feed(content.as_bytes());
+        let mut offset = content.len();
+        if !frame["id"].is_null() {
+            // ID zero means "latest blob", which may belong to another request.
+            let id = frame["id"]
+                .as_u64()
+                .filter(|&id| id != 0)
+                .context("invalid Rex format blob ID")?;
+            loop {
+                let query = json!({"id":id,"offset":offset,"max_bytes":CHUNK});
+                let part = self
+                    .call("com.superlogical.terminal.blob_read", block.terminal(query))
+                    .await?;
+                ensure!(part["id"] == id, "Rex format blob changed");
+                let bytes = field(&part, "data")?.as_bytes();
+                ensure!(!bytes.is_empty(), "empty Rex format chunk");
+                terminal.feed(bytes);
+                offset += bytes.len();
+                if part["eof"].as_bool().context("missing Rex blob EOF")? {
+                    break;
+                }
+            }
+        } else {
+            ensure!(frame["eof"] != false, "incomplete Rex terminal export");
+        }
+        if let Some(total) = frame["total"].as_u64() {
+            ensure!(
+                offset as u64 == total,
+                "incorrect Rex terminal export length"
+            );
+        }
+        Ok(terminal)
     }
 
     async fn request(&mut self, method: &str, payload: Value) -> Result<Option<Value>> {

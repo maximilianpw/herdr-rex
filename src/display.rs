@@ -1,4 +1,7 @@
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -26,21 +29,33 @@ impl Display {
         }
     }
 
-    pub fn consume(&mut self, mut chunk: &[u8], outer: (u16, u16)) -> Result<Option<i64>> {
-        let mut out = io::stdout().lock();
+    pub async fn consume(
+        &mut self,
+        mut chunk: &[u8],
+        outer: (u16, u16),
+        recover: impl Future<Output = Result<Terminal>>,
+    ) -> Result<Option<i64>> {
         if let Screen::Snapshot { bytes, next } = &mut self.screen {
             bytes.extend_from_slice(chunk);
             let Some(end) = snapshot_end(bytes, next)? else {
                 return Ok(None);
             };
-            let terminal = Terminal::decode(&bytes[..end]).context("decode Ghostty snapshot")?;
-            terminal.paint(&mut out)?;
+            let terminal =
+                match Terminal::decode(&bytes[..end]).context("decode Ghostty snapshot")? {
+                    Some(terminal) => terminal,
+                    None => tokio::time::timeout(Duration::from_secs(15), recover)
+                        .await
+                        .context("Rex VT recovery timed out")?
+                        .context("Ghostty rejected snapshot and Rex VT recovery failed")?,
+                };
+            terminal.paint(&mut io::stdout().lock())?;
             chunk = &chunk[chunk.len() - (bytes.len() - end)..];
             self.screen = Screen::Live(terminal);
         }
         let Screen::Live(terminal) = &mut self.screen else {
             unreachable!()
         };
+        let mut out = io::stdout().lock();
         let mut exit = None;
         self.filter.feed(chunk, |part| {
             match part {
@@ -144,6 +159,39 @@ impl ApcFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_waits_for_a_complete_snapshot() {
+        let mut display = Display::new(42);
+        let partial = b"GHOSTSNP\xff\xff\x06\0\0\0\0\0\0\0\0";
+        let result = display
+            .consume(partial, (80, 24), async {
+                panic!("recovery before FINISH")
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, None);
+        let error = display
+            .consume(b"\0", (80, 24), async {
+                anyhow::bail!("export unavailable")
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Rex VT recovery failed"));
+        assert_eq!(error.root_cause().to_string(), "export unavailable");
+    }
+
+    #[tokio::test]
+    async fn invalid_framing_does_not_attempt_recovery() {
+        let invalid = b"GHOSTSNP\xff\xff\x06\0\x01\0\0\0\0\0\0\0";
+        let error = Display::new(42)
+            .consume(invalid, (80, 24), async {
+                panic!("cannot locate the start of live output")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "invalid Ghostty FINISH record");
+    }
 
     #[test]
     fn filters_only_matching_apcs_at_every_split() {

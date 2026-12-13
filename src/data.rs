@@ -120,8 +120,17 @@ impl Data {
         unreachable!()
     }
 
-    pub fn consume(&mut self, bytes: &[u8], outer: (u16, u16)) -> Result<Option<i64>> {
-        let exit = self.display.consume(bytes, outer)?;
+    pub async fn consume(
+        &mut self,
+        bytes: &[u8],
+        outer: (u16, u16),
+        control: &mut Control,
+        block: &Block,
+    ) -> Result<Option<i64>> {
+        let exit = self
+            .display
+            .consume(bytes, outer, control.formatted_terminal(block))
+            .await?;
         self.consumed += bytes.len() as u64;
         Ok(exit)
     }

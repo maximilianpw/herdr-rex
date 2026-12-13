@@ -287,6 +287,10 @@ Use the same `shell` form for `herdr-rex new`, `herdr-rex new-window`,
 - A dropped terminal stream can resume while the control connection stays live.
   A lost control connection requires a new attachment. `watch` recreates
   missing panes when it reconnects.
+- If Ghostty rejects a complete snapshot, the bridge asks Rex for a formatted
+  copy of the terminal and continues on the same live stream. The copy may
+  omit unfinished escape sequences or include output that is then replayed
+  by the stream. Recovery times out after 15 seconds.
 
 ## Development
 
@@ -296,8 +300,9 @@ Zig tools, then `cargo test`, `cargo fmt --check` and
 
 On Linux, `scripts/smoke.sh` exercises the release binary with temporary Rex
 and Herdr servers, including a loopback-only TCP listener and HTTP proxy.
-The suite checks background agent status, delays splits, rejects an
-attachment, and stalls a snapshot to exercise recovery. It needs
+The suite checks background agent status and live input after a rejected
+Ghostty snapshot. It also delays splits, rejects an attachment and stalls
+a Herdr snapshot to exercise recovery. It needs
 `setsid` and `rex` on `PATH` (or set `REX_BIN`). Set `HERDR_BIN` to select a
 Herdr binary; otherwise the script uses `herdr` on `PATH` or builds v0.9.5 with Nix.
 

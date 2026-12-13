@@ -20,7 +20,9 @@ impl Drop for Terminal {
 }
 
 impl Terminal {
-    pub fn decode(snapshot: &[u8]) -> Result<Self> {
+    // An incompatible snapshot can be recovered from Rex's VT export.
+    // Allocation and decoder setup failures are still fatal.
+    pub fn decode(snapshot: &[u8]) -> Result<Option<Self>> {
         let mut decoder = ptr::null_mut();
         let mut terminal = ptr::null_mut();
         unsafe {
@@ -35,11 +37,32 @@ impl Terminal {
                 GhosttySnapshotDecoderOption_GHOSTTY_SNAPSHOT_DECODER_OPT_RETAIN_CONTINUATION,
                 ptr::from_ref(&true).cast(),
             ))
-            .and_then(|_| check(ghostty_snapshot_decoder_decode(decoder, &mut terminal)));
+            .map(|_| ghostty_snapshot_decoder_decode(decoder, &mut terminal));
             ghostty_snapshot_decoder_free(decoder);
-            result?;
+            let code = result?;
+            if code == GhosttyResult_GHOSTTY_INVALID_VALUE {
+                return Ok(None);
+            }
+            check(code)?;
         }
-        Ok(Self(terminal))
+        Ok(Some(Self(terminal)))
+    }
+
+    pub fn blank(cols: u16, rows: u16) -> Result<Self> {
+        ensure!(cols > 0 && rows > 0, "empty Rex terminal size");
+        let mut raw = ptr::null_mut();
+        unsafe { check(ghostty_terminal_new(ptr::null(), &mut raw, cols, rows))? };
+        let terminal = Self(raw);
+        // paint() exports unfinished escape sequences after a resize.
+        let limit: usize = 1024 * 1024;
+        unsafe {
+            check(ghostty_terminal_set(
+                terminal.0,
+                GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+                ptr::from_ref(&limit).cast(),
+            ))?;
+        }
+        Ok(terminal)
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, width: u32, height: u32) -> Result<()> {
@@ -109,4 +132,24 @@ unsafe fn write_allocated(
         result?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovered_terminal_repaints_after_resize() -> Result<()> {
+        assert!(Terminal::blank(0, 24).is_err());
+        assert!(Terminal::blank(80, 0).is_err());
+        let mut terminal = Terminal::blank(80, 24)?;
+        terminal.feed(b"\x1b[?1049h\x1b[>1uWorking\x1b[3");
+        terminal.resize(100, 30, 0, 0)?;
+        let mut output = Vec::new();
+        terminal.paint(&mut output)?;
+        let output = String::from_utf8(output)?;
+        assert!(output.contains("Working"));
+        assert!(output.ends_with("\x1b[3"));
+        Ok(())
+    }
 }

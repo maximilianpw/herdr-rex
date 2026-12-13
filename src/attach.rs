@@ -133,7 +133,7 @@ async fn run(
             message = data.socket.next() => {
                 let code = match message {
                     Some(Ok(Message::Binary(bytes))) => {
-                        if let Some(code) = data.consume(&bytes, outer)? {break Some(code);}
+                        if let Some(code) = data.consume(&bytes, outer, control, block).await? {break Some(code);}
                         continue;
                     }
                     Some(Ok(Message::Close(Some(frame)))) => match frame.code {

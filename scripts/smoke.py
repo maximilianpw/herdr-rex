@@ -48,7 +48,8 @@ proxy_path = os.environ["HOME"] + "/proxy.sock"
 server_path = os.environ["XDG_RUNTIME_DIR"] + "/rex/server.sock"
 
 
-def relay(client, channel, path=server_path, initial=b""):
+def relay(client, channel, path=server_path, initial=b"", reject_snapshot=None):
+    tail = b""
     with client, socket.socket(socket.AF_UNIX) as server:
         if channel == 2:
             time.sleep(0.6)
@@ -61,6 +62,16 @@ def relay(client, channel, path=server_path, initial=b""):
                 data = source.recv(65536)
                 if not data:
                     return
+                if source is server and reject_snapshot and not reject_snapshot.is_set():
+                    # Preserve the frame lengths and FINISH marker, but give
+                    # Ghostty an unsupported snapshot version.
+                    header = tail + data
+                    start = header.find(b"GHOSTSNP")
+                    if start >= 0 and start + 8 < len(header):
+                        pos = start + 8 - len(tail)
+                        data = data[:pos] + b"\xff" + data[pos + 1:]
+                        reject_snapshot.set()
+                    tail = header[-8:]
                 (server if source == client else client).sendall(data)
 
 
@@ -325,10 +336,13 @@ def remote_rex(*args):
     return subprocess.check_output([sys.argv[1], *args], env=remote_env, text=True, timeout=12)
 
 
+rejected_snapshot = threading.Event()
+
+
 class HttpProxy(socketserver.BaseRequestHandler):
     def handle(self):
         try:
-            relay(self.request, None, str(remote / "run/rex/server.sock"))
+            relay(self.request, None, str(remote / "run/rex/server.sock"), reject_snapshot=rejected_snapshot)
         except (ConnectionError, FileNotFoundError):
             pass
 
@@ -340,7 +354,16 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), HttpProxy) as proxy_serve
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(f'default = "away"\n[servers]\nlocal = "unix://{server_path}"\naway = "{address}"\n')
     try:
-        remote_rex("new", "mirror", *program("remote-ready"))
+        fake_pi = remote / "home/pi"
+        fake_pi.write_text(f"#!{sys.executable}\n" + r"""
+print(("ñ" * 65 + "\n") * 3200 + "remote-ready")
+print("⠋ Working")
+print("received-" + input().upper())
+input()
+""")
+        fake_pi.chmod(0o700)
+        remote_rex("new", "mirror", "--shell=none", "--", str(fake_pi))
+        wait_for(lambda: "remote-ready" in remote_rex("capture", "-s", "mirror", "--trim"), "Pi ready")
         listed = json.loads(bridge("sessions", "--json"))
         assert {row["server"] for row in listed if row["label"] == "mirror"} == {"local", "away"}, listed
         assert bridge("sessions").startswith("SERVER\tLABEL\tID\tWINDOWS\tBLOCKS\n")
@@ -355,7 +378,25 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), HttpProxy) as proxy_serve
         state = snapshot()
         current, = [item for item in state["workspaces"] if item["workspace_id"] == state["focused_workspace_id"]]
         assert current["label"] == "away: mirror" and current["tokens"]["rex_server"] == address, current
-        wait_for(lambda: "remote-ready" in herdr("pane", "read", state["focused_pane_id"]), "named HTTP attach")
+        pane = state["focused_pane_id"]
+        wait_for(lambda: "remote-ready" in herdr("pane", "read", pane), "named HTTP attach")
+        assert rejected_snapshot.is_set()
+        wait_for(lambda: herdr("pane", "get", pane)["pane"].get("agent_status") == "working",
+                 "agent detection after VT recovery")
+        herdr("pane", "run", pane, "live")
+        wait_for(lambda: "received-LIVE" in herdr("pane", "read", pane), "live I/O after VT recovery")
+        print("PASS: rejected Ghostty snapshot recovers over HTTP with multi-part VT, agent status and live I/O")
+
+        rejected_snapshot.clear()
+        remote_rex("new", "alternate", "--shell=none", "--", sys.executable, "-c",
+                   r'print("\033[?1049halternate-ready"); input()')
+        wait_for(lambda: "alternate-ready" in remote_rex("capture", "-s", "alternate", "--trim"), "alternate screen")
+        bridge("open", "alternate", "--server", "away")
+        pane = snapshot()["focused_pane_id"]
+        wait_for(lambda: "alternate-ready" in herdr("pane", "read", pane), "alternate screen recovery")
+        assert rejected_snapshot.is_set()
+        print("PASS: rejected alternate screen snapshot recovers from a single VT reply")
+
         bridge("new", "--label", "preferred")
         assert any(row["label"] == "preferred" and row["server"] == "away" for row in json.loads(bridge("sessions", "--json")))
         print("PASS: two named servers, JSON, environment selection, workspace label and default server")
