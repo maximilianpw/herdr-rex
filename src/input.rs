@@ -109,6 +109,23 @@ pub fn filter_input(input: &mut Vec<u8>, key: DetachKey) -> Result<Input> {
         if rest == "\x1b" && can_buffer {
             break;
         }
+        // OSC, DCS and APC replies end in ST; OSC also accepts BEL.
+        if let [0x1b, kind @ (b']' | b'P' | b'_'), ..] = rest.as_bytes() {
+            let body = &rest[2..];
+            let end = body.find(char::is_control).unwrap_or(body.len());
+            let length = match &body.as_bytes()[end..] {
+                [0x1b, b'\\', ..] => 2,
+                [0x07, ..] if *kind == b']' => 1,
+                [] | [0x1b] if can_buffer => break,
+                _ => 0,
+            };
+            if length != 0 {
+                let (reply, tail) = rest.split_at(2 + end + length);
+                output.text.push_str(reply);
+                rest = tail;
+                continue;
+            }
+        }
         if let Some(body) = rest.strip_prefix("\x1b[") {
             let end = body
                 .bytes()
@@ -200,13 +217,15 @@ mod tests {
     #[test]
     fn terminal_replies_do_not_count_as_user_input() {
         let key = detach_key("ctrl-]").unwrap();
-        let reports = b"\x1b[5;1R\x1b[?62;22c\x1b[I";
+        let reports = b"\x1b[5;1R\x1b[?62;22c\x1b[I\
+            \x1b]11;rgb:0000/0000/0000\x1b\\\x1b]10;rgb:ffff/ffff/ffff\x07\
+            \x1bP>|terminal(1.0)\x1b\\\x1b_Gi=1;OK\x1b\\";
         for split in 0..=reports.len() {
             let mut pending = reports[..split].to_vec();
             let first = filter_input(&mut pending, key).unwrap();
             pending.extend_from_slice(&reports[split..]);
             let second = filter_input(&mut pending, key).unwrap();
-            assert!(!first.user_input && !second.user_input);
+            assert!(!first.user_input && !second.user_input, "split at {split}");
             assert_eq!((first.text + &second.text).as_bytes(), reports);
         }
         let mut mixed = reports.to_vec();

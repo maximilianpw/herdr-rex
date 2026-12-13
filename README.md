@@ -184,13 +184,13 @@ herdr-rex attach --session work --block logs
 ```
 
 `--cwd` is a directory on the Rex host. With only `--session`, `attach` shows
-the focused block of the active window. `attach` always asks Rex for its
-terminal's size. Rex applies that at once when no client owns the block, and
-otherwise keeps the owner's size, so viewing a block another client owns
-doesn't resize it. Your first input claims ownership and resizes the block to
-your terminal; if another client takes over, your next input reclaims it.
-Mirrored panes use this default too. Use `--own` to claim immediately or
-`--no-own` to never claim. In standalone `attach`, **Ctrl-]** detaches
+the focused block of the active window. Attaching or resizing a passive pane
+leaves the Rex terminal size alone, even when nobody owns it. Your first
+keystroke claims ownership and resizes the block to your current terminal.
+If another client takes over, your next input reclaims it. Automatic terminal
+replies such as color reports don't count as keystrokes. Mirrored panes use
+this default too. Use `--own` to claim immediately or `--no-own` to forward
+input without ever claiming or resizing. In standalone `attach`, **Ctrl-]** detaches
 without ending the program. Change it with `--detach-key ctrl-x` or a single
 ASCII character, or disable detaching with `--detach-key none`.
 

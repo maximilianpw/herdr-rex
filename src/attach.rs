@@ -84,7 +84,8 @@ async fn run(
     let mut outer = if args.own {
         claim(control, block, &tty, owned).await?
     } else {
-        resize(control, block, &tty).await?
+        // Rex applies a resize immediately if nobody owns the block.
+        tty.size()?
     };
     let mut data = Data::open(control, block).await?;
     let mut input = [0; 8192];
@@ -116,7 +117,11 @@ async fn run(
                 continue;
             }
             _ = winch.recv() => {
-                outer = resize(control, block, &tty).await?;
+                outer = if *owned {
+                    resize(control, block, &tty).await?
+                } else {
+                    tty.size()?
+                };
                 continue;
             }
             count = tty.read(&mut input) => {

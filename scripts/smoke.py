@@ -29,8 +29,8 @@ def wait_for(predicate, description):
     raise AssertionError(f"timeout: {description}")
 
 
-def size():
-    return json.loads(rex("block", "call", "size", "-s", "counter"))
+def size(session="counter"):
+    return json.loads(rex("block", "call", "size", "-s", session))
 
 
 def has_size(columns, rows):
@@ -154,12 +154,45 @@ input()
     wait_for(lambda: seen(b"keyboard-ready"), "keyboard program attached")
     os.write(master, b"\r")
     wait_for(lambda: seen(b"\x1b[>3u"), "kitty keyboard mode enabled live")
-    assert json.loads(rex("block", "call", "size", "-s", "keyboard"))["owner"] is None
+    keyboard_size = size("keyboard")
+    assert keyboard_size["owner"] is None and not keyboard_size["desired"]
     assert termios.tcgetattr(slave) != saved
     os.write(master, b"\x1b[93;5u")
     assert client.wait(timeout=4) == 0
     assert termios.tcgetattr(slave) == saved
     print("PASS: TCP attach, --no-own, kitty keyboard detach and tty restore")
+
+    reply = b"\x1b]11;rgb:0000/0000/0000\x1b\\"
+    follower = f'''
+import sys, tty
+tty.setraw(0)
+print("follower-ready")
+assert sys.stdin.buffer.read({len(reply)}) == {reply!r}
+print("reply-received")
+assert sys.stdin.buffer.read(1) == b"x"
+print("key-received")
+sys.stdin.buffer.read(1)
+'''
+    rex("new", "follower", "--shell=none", "--", sys.executable, "-u", "-c", follower)
+    output.clear()
+    client = subprocess.Popen(
+        [binary, "attach", "--session", "follower"], stdin=slave, stdout=slave, stderr=slave,
+    )
+    wait_for(lambda: seen(b"follower-ready"), "passive attach")
+    assert not size("follower")["desired"]
+    termios.tcsetwinsize(slave, (40, 119))
+    client.send_signal(signal.SIGWINCH)
+    os.write(master, reply)
+    wait_for(lambda: seen(b"reply-received"), "terminal reply forwarded")
+    passive = size("follower")
+    assert passive["owner"] is None and not passive["desired"]
+    os.write(master, b"x")
+    wait_for(lambda: seen(b"key-received"), "first key forwarded")
+    active = size("follower")
+    assert active["owner"] and (active["columns"], active["rows"]) == (119, 40)
+    os.write(master, b"\x1d")
+    assert client.wait(timeout=4) == 0
+    print("PASS: passive attach, local resize, color reply and first key ownership")
 except Exception:
     print(f"PTY output: {output[-1500:]!r}", file=sys.stderr)
     raise
