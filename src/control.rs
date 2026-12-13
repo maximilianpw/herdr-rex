@@ -2,12 +2,14 @@ use std::collections::VecDeque;
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     Attach,
     server::{Server, Socket},
+    view::View,
 };
 
 const CONTROL: &str = "rex.control.v1";
@@ -40,6 +42,12 @@ pub fn session_change(message: &Value) -> Option<(&str, SessionChange)> {
         },
         _ => None,
     }
+}
+
+#[derive(Deserialize)]
+pub struct Session {
+    pub session_id: String,
+    pub label: String,
 }
 
 pub struct Control {
@@ -110,9 +118,36 @@ impl Control {
             .context("Rex session no longer exists")
     }
 
-    pub async fn live_view(&mut self, session: &str) -> Result<Option<Value>> {
+    pub async fn sessions(&mut self) -> Result<Vec<Session>> {
+        let mut result = self
+            .call("session.attach_all", json!({"event_scope":"session"}))
+            .await?;
+        let sessions = result
+            .get_mut("sessions")
+            .context("missing Rex sessions")?
+            .take();
+        Ok(serde_json::from_value::<Option<Vec<Session>>>(sessions)?.unwrap_or_default())
+    }
+
+    pub async fn counts(&mut self, session: &str) -> Result<Option<(usize, usize)>> {
+        let query = json!({"session_id":session});
+        let Some(view) = self.request("session.view", query.clone()).await? else {
+            return Ok(None);
+        };
+        let Some(blocks) = self.request("session.list_blocks", query).await? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            array(&view["windows"]).len(),
+            array(&blocks["blocks"]).len(),
+        )))
+    }
+
+    pub async fn live_view(&mut self, session: &str) -> Result<Option<View>> {
         self.request("session.view", json!({"session_id":session}))
-            .await
+            .await?
+            .map(|view| View::parse(session, view))
+            .transpose()
     }
 
     async fn request(&mut self, method: &str, payload: Value) -> Result<Option<Value>> {
@@ -125,7 +160,9 @@ impl Control {
             if response["type"] == "event" {
                 self.events.push_back(response);
             } else if response["type"] == "response" && response["id"] == id {
-                if method == "session.view" && response["error"]["code"] == "session_not_found" {
+                if matches!(method, "session.view" | "session.list_blocks")
+                    && response["error"]["code"] == "session_not_found"
+                {
                     return Ok(None);
                 }
                 if let Some(message) = response["error"]["message"].as_str() {
@@ -162,17 +199,12 @@ impl Control {
         let target = self
             .resolve(args.session.as_deref(), args.block.as_deref())
             .await?;
-        let session = target["session_id"]
-            .as_str()
-            .context("missing session ID")?;
+        let session = field(&target, "session_id")?;
         let payload = json!({"session_id": session});
         let attached = self.call("session.attach", payload).await?;
         let view = &attached["view"];
         let block = if args.block.is_some() {
-            target["block_id"]
-                .as_str()
-                .context("missing block ID")?
-                .to_owned()
+            field(&target, "block_id")?.to_owned()
         } else {
             focused_block(view)?.to_owned()
         };
@@ -189,10 +221,7 @@ impl Control {
             })
             .map(str::to_owned);
         Ok(Block {
-            client: attached["client_id"]
-                .as_str()
-                .context("missing client ID")?
-                .into(),
+            client: field(&attached, "client_id")?.into(),
             session: session.to_owned(),
             block,
             label,
@@ -209,6 +238,12 @@ pub struct Block {
     pub session: String,
     pub block: String,
     pub label: Option<String>,
+}
+
+pub fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value[key]
+        .as_str()
+        .with_context(|| format!("missing {key}"))
 }
 
 pub fn array(value: &Value) -> &[Value] {
@@ -248,12 +283,8 @@ fn target_query(session: Option<&str>, block: Option<&str>) -> Value {
 }
 
 fn focused_block(view: &Value) -> Result<&str> {
-    let active = view["active_window_id"]
-        .as_str()
-        .context("no active window")?;
-    view["windows"]
-        .as_array()
-        .context("no windows")?
+    let active = field(view, "active_window_id")?;
+    array(&view["windows"])
         .iter()
         .find(|window| window["window_id"] == active)
         .and_then(|window| window["focused_block_id"].as_str())

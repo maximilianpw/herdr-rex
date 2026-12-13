@@ -48,12 +48,13 @@ proxy_path = os.environ["HOME"] + "/proxy.sock"
 server_path = os.environ["XDG_RUNTIME_DIR"] + "/rex/server.sock"
 
 
-def relay(client, channel, path=server_path):
+def relay(client, channel, path=server_path, initial=b""):
     with client, socket.socket(socket.AF_UNIX) as server:
         if channel == 2:
             time.sleep(0.6)
             reconnected.set()
         server.connect(path)
+        server.sendall(initial)
         while not (channel == 1 and drop.is_set()):
             ready, _, _ = select.select([client, server], [], [], 0.01)
             for source in ready:
@@ -503,13 +504,35 @@ try:
     herdr("pane", "run", root_pane, "cd /tmp")
     wait_for(lambda: pane_info(root_pane).get("cwd") == "/tmp", "Herdr sees Rex cwd after Ctrl-]")
     assert json.loads(rex("block", "call", "process", "-b", root_block))["child"]["cwd"] == "/tmp"
-    fake = Path(os.environ["HOME"]) / "claude"
-    fake.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+    herdr("workspace", "focus", focused)
+    fake = Path(os.environ["HOME"]) / "codex"
+    fake.write_text(f"#!{sys.executable}\n" + r"""
+for title in ["⠋ Working", "Action Required", "⠋ Working", "codex"]:
+    print(f"\033]0;{title}\007", flush=True)
+    input()
+""")
     fake.chmod(0o700)
     rex("send", "-b", root_block, f"{fake}\r")
-    wait_for(lambda: pane_info(root_pane).get("agent") == "claude", "report foreground agent")
+
+    def background_status(expected):
+        state = snapshot()
+        assert state["focused_workspace_id"] == focused
+        agents = [agent for agent in state["agents"] if agent["pane_id"] == root_pane]
+        rows = [row for kind in ("panes", "tabs", "workspaces") for row in state[kind]
+                if row["workspace_id"] == workspace_id]
+        return (len(agents) == 1 and agents[0]["agent"] == "codex"
+                and agents[0]["tokens"]["rex_block"] == root_block
+                and len(rows) == 3 and rows[0].get("agent") == "codex"
+                and all(row.get("agent_status") == expected for row in rows + agents))
+
+    for status in ("working", "blocked", "working", "done"):
+        wait_for(lambda: background_status(status), f"background agent {status}")
+        if status != "done":
+            rex("send", "-b", root_block, "\r")
     rex("send", "-b", root_block, "\x03")
     wait_for(lambda: not pane_info(root_pane).get("agent"), "release foreground agent")
+    assert all(agent["pane_id"] != root_pane for agent in snapshot()["agents"])
+    print("PASS: Agents panel tracks a background Rex pane through status changes and exit")
     herdr("workspace", "close", workspace_id)
     wait_for(lambda: session not in {row["session_id"] for row in json.loads(bridge("sessions", "--json"))},
              "native workspace close destroys session")
@@ -552,3 +575,97 @@ finally:
     watch.terminate()
     assert watch.wait(timeout=5) == 0
 print("PASS: watch reconnects after Rex restart and exits cleanly on SIGTERM")
+
+
+# Exercise the real coordination between processes while controlling the point
+# at which Herdr admits a command. All clients use the same test socket.
+real_socket = json.loads(subprocess.check_output(
+    [os.environ["HERDR_BIN_PATH"], "status", "server", "--json"]))["socket"]
+test_socket = str(Path(os.environ["HOME"]) / "herdr-test.sock")
+discovery = Path(os.environ["HOME"]) / "test-herdr"
+discovery.write_text(f"#!{sys.executable}\nprint({json.dumps({'socket': test_socket})!r})\n")
+discovery.chmod(0o700)
+reject = threading.Event()
+submitted = threading.Event()
+resume = threading.Event()
+snapshot_started = threading.Event()
+pause_snapshot = threading.Event()
+
+
+class HerdrProxy(socketserver.BaseRequestHandler):
+    def handle(self):
+        request = self.request.makefile("rb").readline()
+        method = json.loads(request)["method"]
+        if method == "pane.send_input" and reject.is_set():
+            reject.clear()
+            self.request.sendall(b'{"id":"herdr-rex","error":{"code":"rejected","message":"test rejection"}}\n')
+            return
+        if method == "pane.split":
+            submitted.set()
+            assert resume.wait(6)
+        if method == "session.snapshot" and pause_snapshot.is_set():
+            snapshot_started.set()
+            resume.wait(6)
+            return
+        try:
+            relay(self.request, None, real_socket, request)
+        except ConnectionError:
+            pass
+
+
+with socketserver.ThreadingUnixStreamServer(test_socket, HerdrProxy) as proxy_server:
+    threading.Thread(target=proxy_server.serve_forever, daemon=True).start()
+    env = os.environ | {"HERDR_BIN_PATH": str(discovery)}
+    watch = subprocess.Popen([binary, "watch", "--adopt-new-workspaces"], env=env)
+    try:
+        session = create_session("watch-ready")["session_id"]
+        wait_for(lambda: len(panes()) == 1, "watcher running")
+        # An explicit rejection must leave the native shell and workspace alone.
+        reject.set()
+        native = herdr("workspace", "create", "--label", "failed-adoption")
+        native_id = native["workspace"]["workspace_id"]
+        wait_for(lambda: not reject.is_set(), "rejected pane submission")
+        wait_for(lambda: all(item["label"] != "failed-adoption" for item in
+                             json.loads(rex("api", "call", "session.list"))["sessions"]), "adoption rollback")
+        bridge("new", "--label", "concurrent", HERDR_BIN_PATH=str(discovery))
+        root_pane = snapshot()["focused_pane_id"]
+        tokens = pane_info(root_pane)["tokens"]
+        session, root_block = tokens["rex_session"], tokens["rex_block"]
+        with subprocess.Popen([binary, "split", "--pane", root_pane], env=env) as command:
+            assert submitted.wait(5)
+            time.sleep(.4)  # Hold through the watcher's debounce period.
+            resume.set()
+            assert command.wait(timeout=6) == 0
+        wait_for(lambda: len(panes()) == 2, "manual split with watcher")
+        assert len([p for p in snapshot()["panes"] if p.get("tokens", {}).get("rex_session") == session]) == 2
+        layout = api("session.view")["windows"][0]["layers"][0]["layout"]
+        lower = api("session.new_split", anchor_id=layout["split"]["split_id"],
+                    direction="vertical", side="after", layout=shell)["block_ids"][0]
+        wait_for(lambda: lower in panes() and root_pane not in {p["pane_id"] for p in snapshot()["panes"]},
+                 "replacement tab finished")
+        state = snapshot()
+        current = [p for p in state["panes"] if p.get("tokens", {}).get("rex_session") == session]
+        assert len(current) == len(live_blocks()) == 3, current
+        assert set(panes()) == live_blocks()
+        layout = herdr("pane", "layout", "--pane", panes()[lower])["layout"]
+        rect = next(p["rect"] for p in layout["panes"] if p["pane_id"] == panes()[lower])
+        assert rect["width"] == layout["area"]["width"] and rect["y"] > 0, rect
+        assert not pane_info(native["root_pane"]["pane_id"]).get("tokens")
+        assert not next(w for w in state["workspaces"] if w["workspace_id"] == native_id).get("tokens")
+        print("PASS: failed adoption leaves native workspace intact, concurrent split, full-width subtree")
+        bridge("new-window", "--pane", panes()[lower], HERDR_BIN_PATH=str(discovery))
+        bridge("sync", "--pane", panes()[lower], HERDR_BIN_PATH=str(discovery))
+        assert len(live_blocks()) == len(panes()) == 4
+        assert len(api("session.view")["windows"]) == 2
+        resume.clear()
+        pause_snapshot.set()
+        herdr("workspace", "rename", native_id, "still-native")
+        assert snapshot_started.wait(5)
+        watch.terminate()
+        assert watch.wait(timeout=1) == 0
+        print("PASS: SIGTERM interrupts a stalled Herdr snapshot")
+    finally:
+        resume.set()
+        if watch.poll() is None:
+            watch.terminate()
+            watch.wait(timeout=5)

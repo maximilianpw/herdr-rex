@@ -11,4 +11,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
       - run: nix build
-      - run: nix develop -c cargo test
+      - run: nix develop -c cargo fmt --check
+      - run: nix develop -c cargo test --locked
+      - run: nix develop -c cargo clippy --locked --all-targets -- -D warnings

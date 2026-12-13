@@ -93,10 +93,16 @@ It mirrors existing sessions at startup, follows session, window and block
 changes, and reconciles again after reconnecting. It waits for both servers;
 it never starts them. Stop it with Ctrl-C or SIGTERM.
 
+You can use the manual commands while the watcher is running. They coordinate
+through an advisory lock file beside the Herdr socket. The bridge uses the
+Herdr CLI to locate that socket, then sends commands and receives events over
+the socket.
+
 With `--adopt-new-workspaces`, a new untagged Herdr workspace becomes a Rex
 session in that workspace's directory. Existing untagged workspaces stay
-local. Omit the flag to keep new workspaces local too. Use at most one
-adopting watcher per Herdr server.
+local. If Herdr rejects the attachment command, the workspace stays local
+and the watcher rolls back the new Rex session. Omit the flag to keep new
+workspaces local too. Use at most one adopting watcher per Herdr server.
 
 **Closing a mirrored pane in Herdr ends its program**, just like a plain
 Herdr pane. With `watch` running, closing a tab ends its Rex window and
@@ -105,10 +111,20 @@ the Herdr client instead to leave programs running.
 
 Mirrored panes forward Ctrl-] to the program. They follow the Rex foreground
 process's directory when it exists locally and pass through terminal titles.
-Once a second, `attach` checks for Claude, Codex, Pi, Gemini, OpenCode, Aider
-and Copilot processes and reports their presence to Herdr. Status is `unknown`:
-process identity doesn't tell us whether an agent is idle, working or waiting
-for approval. The bridge doesn't invent agent session IDs or resume commands.
+
+Each mirrored pane with a recognized foreground agent gets a row in Herdr's
+**Agents** panel, including panes in other tabs and workspaces. Click the row
+to jump to that pane. The same agent appears in `herdr agent list` and drops
+out of both lists when it exits.
+
+Once a second, `attach` checks Rex for Claude, Codex, Pi, Gemini, OpenCode,
+Aider and Copilot processes. It uses Herdr's terminal title and screen rules
+to report activity. Herdr can show `done` for work that finished in the
+background. Agents without a matching detector stay `unknown`.
+
+After upgrading, the new behavior applies to new attachments. Existing
+attachments keep running their original binary until they reconnect through
+a new `attach` process.
 
 Herdr 0.9.5 plugin startup hooks are for one-shot commands. Use a user service
 for `watch` instead. Adjust both binary paths below, and set `HERDR_SESSION`
@@ -188,8 +204,9 @@ the Rex program running.
 
 For a manual refresh, run `sync` from a mirrored pane or reopen the session.
 Both use the same reconciliation as `watch`, but return focus to Rex's active
-window. New right and down splits keep existing panes running. A split to the
-left or above, a missing anchor, or a stale pane can require rebuilding that tab.
+window. New right and down splits of individual panes keep existing panes running.
+Splitting a whole group, inserting a pane to the left or above, or finding a
+stale or duplicate pane can require rebuilding that tab.
 
 ## Herdr bindings
 
@@ -278,7 +295,9 @@ Zig tools, then `cargo test`, `cargo fmt --check` and
 `cargo clippy --all-targets -- -D warnings`.
 
 On Linux, `scripts/smoke.sh` exercises the release binary with temporary Rex
-and Herdr servers, including a loopback-only TCP listener and HTTP proxy. It needs
+and Herdr servers, including a loopback-only TCP listener and HTTP proxy.
+The suite checks background agent status, delays splits, rejects an
+attachment, and stalls a snapshot to exercise recovery. It needs
 `setsid` and `rex` on `PATH` (or set `REX_BIN`). Set `HERDR_BIN` to select a
 Herdr binary; otherwise the script uses `herdr` on `PATH` or builds v0.9.5 with Nix.
 
