@@ -81,19 +81,34 @@ you over Herdr's SSH connection, and no Rex port has to be reachable from your
 client. From a script, target that server with
 `ssh HOST herdr-rex open SESSION`.
 
-## Watch
+## Transparent mode
 
-Run `herdr-rex watch --server local` on each Rex machine to keep its Herdr
-workspaces up to date without switching focus. Without `--server`, `watch`
+Run `herdr-rex watch --server local --adopt-new-workspaces` on each Rex
+machine. Use Herdr's normal keys, mouse and sidebar. Splitting a mirrored
+pane starts a Rex shell beside the same block. Creating a tab adds a Rex
+window. Workspace and tab renames flow both ways. Rex changes appear in
+Herdr without switching your focus. Without `--server`, `watch`
 selects one server just like `new`. Run only one watcher per server pair.
 It mirrors existing sessions at startup, follows session, window and block
 changes, and reconciles again after reconnecting. It waits for both servers;
 it never starts them. Stop it with Ctrl-C or SIGTERM.
 
-Closing a mirrored workspace or tab in Herdr doesn't opt it out. It comes back
-on the next change to that Rex session or when the watcher restarts. Destroying
-the Rex session closes its entire mirrored workspace, so keep unrelated work
-in a separate workspace.
+With `--adopt-new-workspaces`, a new untagged Herdr workspace becomes a Rex
+session in that workspace's directory. Existing untagged workspaces stay
+local. Omit the flag to keep new workspaces local too. Use at most one
+adopting watcher per Herdr server.
+
+**Closing a mirrored pane in Herdr ends its program**, just like a plain
+Herdr pane. With `watch` running, closing a tab ends its Rex window and
+closing a workspace destroys the whole session, without undo. Disconnect
+the Herdr client instead to leave programs running.
+
+Mirrored panes forward Ctrl-] to the program. They follow the Rex foreground
+process's directory when it exists locally and pass through terminal titles.
+Once a second, `attach` checks for Claude, Codex, Pi, Gemini, OpenCode, Aider
+and Copilot processes and reports their presence to Herdr. Status is `unknown`:
+process identity doesn't tell us whether an agent is idle, working or waiting
+for approval. The bridge doesn't invent agent session IDs or resume commands.
 
 Herdr 0.9.5 plugin startup hooks are for one-shot commands. Use a user service
 for `watch` instead. Adjust both binary paths below, and set `HERDR_SESSION`
@@ -110,7 +125,7 @@ Description=Mirror local Rex sessions in Herdr
 
 [Service]
 Environment=HERDR_BIN_PATH=%h/.local/bin/herdr
-ExecStart=%h/.local/bin/herdr-rex watch --server local
+ExecStart=%h/.local/bin/herdr-rex watch --server local --adopt-new-workspaces
 Restart=on-failure
 RestartSec=5
 
@@ -133,6 +148,7 @@ Save as `~/Library/LaunchAgents/local.herdr-rex.plist`, then run
   <array>
     <string>/usr/local/bin/herdr-rex</string>
     <string>watch</string><string>--server</string><string>local</string>
+    <string>--adopt-new-workspaces</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict><key>HERDR_BIN_PATH</key><string>/usr/local/bin/herdr</string></dict>
@@ -158,16 +174,17 @@ otherwise keeps the owner's size, so viewing a block another client owns
 doesn't resize it. Your first input claims ownership and resizes the block to
 your terminal; if another client takes over, your next input reclaims it.
 Mirrored panes use this default too. Use `--own` to claim immediately or
-`--no-own` to never claim. **Ctrl-]** detaches
+`--no-own` to never claim. In standalone `attach`, **Ctrl-]** detaches
 without ending the program. Change it with `--detach-key ctrl-x` or a single
-ASCII character.
+ASCII character, or disable detaching with `--detach-key none`.
 
 Use `split --direction right` (the default), `split --direction down`,
 `new-window`, `sync` and `close` from Herdr bindings, not inside the remote shell.
 They read the Rex server, session and block from the Herdr pane selected by
 `--pane ID`, `HERDR_ACTIVE_PANE_ID` or `HERDR_PANE_ID`, in that order. An
-explicit `--server` must match that pane. **`close` ends the Rex program**;
-detaching or closing just the Herdr pane does not.
+explicit `--server` must match that pane. **`close` ends the Rex program**
+even without a watcher. Without `watch`, closing just the Herdr pane leaves
+the Rex program running.
 
 For a manual refresh, run `sync` from a mirrored pane or reopen the session.
 Both use the same reconciliation as `watch`, but return focus to Rex's active

@@ -30,6 +30,8 @@ pub fn session_change(message: &Value) -> Option<(&str, SessionChange)> {
         "session_destroyed" => Some((payload["session_id"].as_str()?, SessionChange::Destroy)),
         "session_event" => match payload["event"]["type"].as_str()? {
             "session_view_changed"
+            | "session_label_changed"
+            | "window_label_changed"
             | "window_created"
             | "window_closed"
             | "block_created"
@@ -103,6 +105,17 @@ impl Control {
     }
 
     pub async fn call(&mut self, method: &str, payload: Value) -> Result<Value> {
+        self.request(method, payload)
+            .await?
+            .context("Rex session no longer exists")
+    }
+
+    pub async fn live_view(&mut self, session: &str) -> Result<Option<Value>> {
+        self.request("session.view", json!({"session_id":session}))
+            .await
+    }
+
+    async fn request(&mut self, method: &str, payload: Value) -> Result<Option<Value>> {
         self.id += 1;
         let id = self.id.to_string();
         self.send(json!({"type":"request", "id":id, "method":method, "payload":payload}))
@@ -112,6 +125,9 @@ impl Control {
             if response["type"] == "event" {
                 self.events.push_back(response);
             } else if response["type"] == "response" && response["id"] == id {
+                if method == "session.view" && response["error"]["code"] == "session_not_found" {
+                    return Ok(None);
+                }
                 if let Some(message) = response["error"]["message"].as_str() {
                     bail!("{method}: {message}");
                 }
@@ -122,7 +138,7 @@ impl Control {
                     self.events
                         .retain(|event| event["seq"].as_u64() > Some(seq));
                 }
-                return Ok(response["payload"].take());
+                return Ok(Some(response["payload"].take()));
             }
         }
     }
@@ -165,7 +181,12 @@ impl Control {
             .flat_map(|window| array(&window["layers"]))
             .flat_map(|layer| array(&layer["blocks"]))
             .find(|entry| entry["block_id"] == block)
-            .and_then(|entry| entry["label"].as_str())
+            .and_then(|entry| {
+                let label = entry["label"].as_str()?;
+                let flavor = entry["flavor"].as_str()?.rsplit('.').next()?;
+                let suffix = block.get(block.len().saturating_sub(8)..)?;
+                (label != flavor && label != format!("Block {suffix}")).then_some(label)
+            })
             .map(str::to_owned);
         Ok(Block {
             client: attached["client_id"]
@@ -254,6 +275,8 @@ mod tests {
         let nested = |kind| json!({"payload":{"type":"session_event","payload":{"session_id":"work","event":{"type":kind}}}});
         for kind in [
             "session_view_changed",
+            "session_label_changed",
+            "window_label_changed",
             "window_created",
             "window_closed",
             "block_created",

@@ -198,7 +198,8 @@ def check_output(block, marker):
     wait_for(lambda: marker in herdr("pane", "read", pane), marker)
     processes = herdr("pane", "process-info", "--pane", pane)["process_info"]["foreground_processes"]
     assert any(process["argv"] == [os.path.abspath(binary), "--server", server_path, "attach",
-                                   "--session", session, "--block", block] for process in processes), processes
+                                   "--session", session, "--block", block, "--detach-key", "none"]
+               for process in processes), processes
 
 
 rex("new", "mirror", *program("left-ready"))
@@ -226,7 +227,9 @@ for window, tab in zip(original["windows"], state["tabs"], strict=True):
     for block in window["layers"][0]["blocks"]:
         check_output(block["block_id"], next(markers))
         pane = herdr("pane", "get", initial[block["block_id"]])["pane"]
-        assert pane["tab_id"] == tab["tab_id"] and pane["label"] == block["label"]
+        assert pane["tab_id"] == tab["tab_id"]
+        default = block["flavor"].split(".")[-1]
+        assert pane.get("label") == (None if block["label"] == default else block["label"]), pane
         assert pane["tokens"]["rex_server"] == server_path
 
 first = original["windows"][0]["layers"][0]
@@ -380,7 +383,7 @@ config.write_text("")
 rex("server", "stop")
 wait_for(lambda: not Path(server_path).exists(), "missing socket at watch startup")
 focused = herdr("workspace", "create", "--label", "focus-check", "--focus")["workspace"]["workspace_id"]
-watch = subprocess.Popen([binary, "watch"])
+watch = subprocess.Popen([binary, "watch", "--adopt-new-workspaces"])
 try:
     time.sleep(0.35)
     assert watch.poll() is None and not Path(server_path).exists()
@@ -419,6 +422,9 @@ try:
     wait_for(lambda: set(panes()) == {root_block, sibling}, "incremental split")
     assert panes()[root_block] == root_pane and mirror_tabs() == [first_tab]
     assert herdr("pane", "get", panes()[sibling])["pane"]["tab_id"] == first_tab
+    time.sleep(2)
+    assert len(api("session.view")["windows"][0]["layers"][0]["blocks"]) == 2
+    assert watched_workspaces()[0]["pane_count"] == 2
     new_block = api("session.new_window", layout=shell)["block_ids"][0]
     wait_for(lambda: new_block in panes() and len(mirror_tabs()) == 2, "watched window")
     assert snapshot()["focused_workspace_id"] == focused
@@ -429,6 +435,86 @@ try:
     wait_for(lambda: not watched_workspaces(), "watched session destroyed")
     print("PASS: watch preserves pane ID on split, adds a tab, removes closed pane and destroyed workspace")
 
+    def pane_info(pane):
+        return herdr("pane", "get", pane)["pane"]
+
+    def live_blocks():
+        return {block["block_id"] for window in api("session.view")["windows"]
+                for block in window["layers"][0]["blocks"]}
+
+    def native_split(pane, direction):
+        return herdr("pane", "split", pane, "--direction", direction, "--focus")["pane"]["pane_id"]
+
+    existing = {item["workspace_id"] for item in snapshot()["workspaces"]}
+    created = herdr("workspace", "create", "--label", "native", "--cwd", os.environ["HOME"], "--focus")
+    workspace = created["workspace"]
+    workspace_id = workspace["workspace_id"]
+    root_pane = created["root_pane"]["pane_id"]
+    wait_for(lambda: "rex_block" in pane_info(root_pane).get("tokens", {}), "adopt workspace root")
+    tokens = pane_info(root_pane)["tokens"]
+    session, root_block = tokens["rex_session"], tokens["rex_block"]
+    assert live_blocks() == {root_block} and api("session.view")["label"] == "native"
+    assert json.loads(rex("block", "call", "process", "-b", root_block))["child"]["cwd"] == os.environ["HOME"]
+    rex("send", "-b", root_block, "echo adopted-root\r")
+    check_output(root_block, "adopted-root")
+    child = native_split(root_pane, "down")
+    wait_for(lambda: child in panes().values(), "adopt native split")
+    child_block = pane_info(child)["tokens"]["rex_block"]
+    assert snapshot()["focused_pane_id"] == child
+    assert api("session.view")["windows"][0]["layers"][0]["layout"]["split"]["direction"] == "vertical"
+    rex("send", "-b", child_block, "echo adopted-child\r")
+    check_output(child_block, "adopted-child")
+    time.sleep(2)
+    assert live_blocks() == {root_block, child_block} and watched_workspaces()[0]["pane_count"] == 2
+    assert {item["workspace_id"] for item in snapshot()["workspaces"]} == existing | {workspace_id}
+    assert not next(item for item in snapshot()["workspaces"] if item["workspace_id"] == focused).get("tokens")
+    herdr("pane", "close", child)
+    wait_for(lambda: live_blocks() == {root_block}, "native pane close")
+    print("PASS: workspace and split adopted in place, cwd, focus, no duplicate, native pane close")
+
+    other = herdr("tab", "create", "--workspace", workspace_id, "--label", "burst", "--focus")
+    tab_id = other["tab"]["tab_id"]
+    tab_pane = other["root_pane"]["pane_id"]
+    wait_for(lambda: tab_pane in panes().values() and len(api("session.view")["windows"]) == 2, "native tab")
+    first = native_split(tab_pane, "right")
+    second = native_split(first, "down")
+    third = native_split(tab_pane, "down")
+    wait_for(lambda: set(panes().values()) == {root_pane, tab_pane, first, second, third}, "three quick splits")
+    assert live_blocks() == set(panes()) and len(live_blocks()) == 5
+    tree = api("session.view")["windows"][1]["layers"][0]["layout"]["split"]
+    for branch, pair in [("before", (tab_pane, third)), ("after", (first, second))]:
+        split = tree[branch]["split"]
+        assert split["direction"] == "vertical"
+        assert tuple(panes()[split[key]["block_id"]] for key in ("before", "after")) == pair
+    herdr("workspace", "rename", workspace_id, "native-renamed")
+    herdr("tab", "rename", tab_id, "tab-renamed")
+    wait_for(lambda: api("session.view")["label"] == "native-renamed" and
+             api("session.view")["windows"][1]["label"] == "tab-renamed", "Herdr to Rex labels")
+    api("session.set_label", label="rex-renamed")
+    api("session.set_window_label", window_id=api("session.view")["windows"][1]["window_id"], label="rex-tab")
+    wait_for(lambda: watched_workspaces()[0]["label"] == "rex-renamed" and
+             any(tab["tab_id"] == tab_id and tab["label"] == "rex-tab" for tab in snapshot()["tabs"]), "Rex to Herdr labels")
+    herdr("tab", "close", tab_id)
+    wait_for(lambda: live_blocks() == {root_block} and len(api("session.view")["windows"]) == 1, "close four-block tab")
+    print("PASS: native tab, three quick nested splits, two-way labels, multi-pane tab close")
+
+    herdr("pane", "send-text", root_pane, "\x1d")
+    herdr("pane", "send-keys", root_pane, "ctrl+c")
+    herdr("pane", "run", root_pane, "cd /tmp")
+    wait_for(lambda: pane_info(root_pane).get("cwd") == "/tmp", "Herdr sees Rex cwd after Ctrl-]")
+    assert json.loads(rex("block", "call", "process", "-b", root_block))["child"]["cwd"] == "/tmp"
+    fake = Path(os.environ["HOME"]) / "claude"
+    fake.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+    fake.chmod(0o700)
+    rex("send", "-b", root_block, f"{fake}\r")
+    wait_for(lambda: pane_info(root_pane).get("agent") == "claude", "report foreground agent")
+    rex("send", "-b", root_block, "\x03")
+    wait_for(lambda: not pane_info(root_pane).get("agent"), "release foreground agent")
+    herdr("workspace", "close", workspace_id)
+    wait_for(lambda: session not in {row["session_id"] for row in json.loads(bridge("sessions", "--json"))},
+             "native workspace close destroys session")
+    print("PASS: no detach, live cwd, agent detection and release, native workspace close")
+
     rex("server", "stop")
     wait_for(lambda: not Path(server_path).exists(), "Rex socket removed")
     rex("server", "start")
@@ -436,6 +522,32 @@ try:
     wait_for(lambda: len(panes()) == 1, "watch reconnect and full reconcile")
     wait_for(lambda: any(item["label"] == "mirror" for item in snapshot()["workspaces"]), "restore original mirror")
     assert len(watched_workspaces()) == 1
+
+    def live_sessions():
+        return {row["session_id"]: row["blocks"] for row in json.loads(bridge("sessions", "--json"))}
+
+    pane = next(iter(panes().values()))
+    attach_pid = next(process["pid"] for process in
+                      herdr("pane", "process-info", "--pane", pane)["process_info"]["foreground_processes"]
+                      if "attach" in process["argv"])
+    os.kill(attach_pid, 9)
+    wait_for(lambda: pane not in panes().values(), "killed attach pane gone")
+    time.sleep(2)
+    assert live_sessions().get(session) == 1, "a crashed attach must not close Rex objects"
+    herdr("server", "stop")
+    time.sleep(2)
+    assert live_sessions().get(session) == 1, "stopping Herdr must not close Rex objects"
+    subprocess.Popen(["setsid", os.environ["HERDR_BIN_PATH"], "server"], stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+    def remirrored():
+        try:
+            return len(watched_workspaces()) == 1 and len(panes()) == 1
+        except subprocess.CalledProcessError:
+            return False
+
+    wait_for(remirrored, "re-mirror after Herdr restart")
+    assert live_sessions().get(session) == 1
+    print("PASS: crashed attach and Herdr restart keep Rex sessions and re-mirror them")
 finally:
     watch.terminate()
     assert watch.wait(timeout=5) == 0

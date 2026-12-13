@@ -49,7 +49,10 @@ enum Command {
     #[command(about = "Mirror a session in Herdr, or pick one interactively")]
     Open { session: Option<String> },
     #[command(about = "Keep a Rex server's sessions mirrored in Herdr without focusing them")]
-    Watch,
+    Watch {
+        #[arg(long, help = "Turn new, untagged Herdr workspaces into Rex sessions")]
+        adopt_new_workspaces: bool,
+    },
     #[command(about = "Create and open a Rex shell session")]
     New {
         #[arg(long)]
@@ -109,21 +112,24 @@ struct Attach {
 
 #[derive(Clone, Copy)]
 enum DetachKey {
+    None,
     Plain(u8),
     Ctrl(u8),
 }
 
 impl DetachKey {
-    fn raw(self) -> u8 {
+    fn raw(self) -> Option<u8> {
         match self {
-            Self::Plain(byte) => byte,
-            Self::Ctrl(byte) => byte & 31,
+            Self::None => None,
+            Self::Plain(byte) => Some(byte),
+            Self::Ctrl(byte) => Some(byte & 31),
         }
     }
 }
 
 fn detach_key(key: &str) -> Result<DetachKey, String> {
     match key.as_bytes() {
+        b"none" => Ok(DetachKey::None),
         [byte] if byte.is_ascii() => Ok(DetachKey::Plain(*byte)),
         [prefix @ .., byte]
             if prefix.eq_ignore_ascii_case(b"ctrl-")
@@ -131,7 +137,7 @@ fn detach_key(key: &str) -> Result<DetachKey, String> {
         {
             Ok(DetachKey::Ctrl(byte.to_ascii_lowercase()))
         }
-        _ => Err("expected one ASCII character or ctrl-KEY (e.g. ctrl-])".into()),
+        _ => Err("expected none, one ASCII character or ctrl-KEY (e.g. ctrl-])".into()),
     }
 }
 
@@ -144,6 +150,7 @@ enum KeyAction {
 fn match_csi(params: &str, final_byte: u8, key: DetachKey) -> KeyAction {
     use KeyAction::*;
     let (code, modifier) = match key {
+        DetachKey::None => return Forward,
         DetachKey::Plain(byte) => (byte, "1"),
         DetachKey::Ctrl(byte) => (byte, "5"),
     };
@@ -237,7 +244,7 @@ fn filter_input(input: &mut Vec<u8>, key: DetachKey) -> Result<Input> {
                 continue;
             }
         }
-        if character == char::from(key.raw()) {
+        if Some(character) == key.raw().map(char::from) {
             output.detach = true;
             break;
         }
@@ -252,7 +259,7 @@ fn filter_input(input: &mut Vec<u8>, key: DetachKey) -> Result<Input> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let Args { server, command } = Args::parse();
-    let servers = Servers::load(matches!(command, Command::Watch))?;
+    let servers = Servers::load(matches!(command, Command::Watch { .. }))?;
     let selected = server.or_else(|| std::env::var("HERDR_REX_SERVER").ok());
     let selected = selected.as_deref();
     let active = |pane| {
@@ -280,7 +287,9 @@ async fn main() -> Result<()> {
             attach(Control::open(servers.single(selected)?.server).await?, args).await
         }
         Command::Sessions { json } => mirror::sessions(servers.listing(selected)?, json).await,
-        Command::Watch => mirror::watch(servers.single(selected)?).await,
+        Command::Watch {
+            adopt_new_workspaces,
+        } => mirror::watch(servers.single(selected)?, adopt_new_workspaces).await,
         Command::New { label, cwd } => mirror::new(servers.single(selected)?, label, cwd).await,
         Command::Open {
             session: Some(session),
@@ -316,7 +325,9 @@ async fn attach(mut control: Control, args: Attach) -> Result<()> {
         .await;
     }
     control.close().await;
-    if let Some(code) = result? {
+    if let Some(code) = result?
+        && args.detach_key.raw().is_some()
+    {
         eprintln!("Rex terminal exited with code {code}");
     }
     Ok(())
@@ -361,6 +372,9 @@ async fn run(
     let mut input = [0; 8192];
     let mut pending = Vec::new();
     let mut escape_deadline = Instant::now();
+    let mut metadata = herdr::PaneMetadata::new(args.detach_key.raw().is_none());
+    let mut refresh = tokio::time::interval(Duration::from_secs(1));
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let exit = loop {
         let forwarded = tokio::select! {
             biased;
@@ -371,6 +385,14 @@ async fn run(
                         Some("block_owner_changed") => *owned = event["payload"]["owner"] == block.client,
                         _ => {}
                     }
+                }
+                continue;
+            }
+            _ = refresh.tick(), if metadata.is_some() => {
+                if let Some(metadata) = &mut metadata && let Ok(process) = control.call(
+                    "com.superlogical.terminal.process", block.terminal(json!({})),
+                ).await {
+                    metadata.update(&process);
                 }
                 continue;
             }
@@ -386,7 +408,7 @@ async fn run(
                 filter_input(&mut pending, args.detach_key)?
             }
             _ = sleep_until(escape_deadline), if pending.starts_with(b"\x1b") => {
-                if args.detach_key.raw() == 0x1b {break None;}
+                if args.detach_key.raw() == Some(0x1b) {break None;}
                 Input { text: String::from_utf8(std::mem::take(&mut pending))?, user_input: true, detach: false }
             }
             message = data.socket.next() => {
@@ -443,9 +465,9 @@ mod tests {
 
     #[test]
     fn default_and_custom_detach_keys() {
-        assert_eq!(attach_args(&[]).detach_key.raw(), 29);
-        assert_eq!(detach_key("Ctrl-a").unwrap().raw(), 1);
-        assert_eq!(detach_key("!").unwrap().raw(), 33);
+        assert_eq!(attach_args(&[]).detach_key.raw(), Some(29));
+        assert_eq!(detach_key("Ctrl-a").unwrap().raw(), Some(1));
+        assert_eq!(detach_key("!").unwrap().raw(), Some(33));
         assert!(detach_key("ctrl-xyz").is_err());
     }
 
@@ -502,6 +524,7 @@ mod tests {
             "\x1b[27;5;93~",
         ] {
             check_splits("ctrl-]", &format!("é{press}after"), "é", true);
+            check_splits("none", press, press, false);
         }
         check_splits("Ctrl-X", "\x1b[120;5u", "", true);
         check_splits("!", "\x1b[33u", "", true);

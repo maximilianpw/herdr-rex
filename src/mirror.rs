@@ -17,7 +17,7 @@ use tokio::{
 use crate::{
     Direction,
     control::{Control, SessionChange, array, session_change},
-    herdr::{self, Panes, call, field},
+    herdr::{self, Changes, Panes, Snapshot, Tab, Workspace, call, field},
     server::NamedServer,
 };
 
@@ -309,27 +309,31 @@ async fn mirror(rex: &mut Control, session: &str, name: &str) -> Result<()> {
     if !skipped.is_empty() {
         eprintln!("Skipping {}", skipped.join(", "));
     }
-    reconcile(&server, session, name, view, true)
+    reconcile(
+        &mut herdr::snapshot(&server)?,
+        &server,
+        session,
+        name,
+        view,
+        true,
+    )
 }
 
-fn workspaces(server: &str) -> Result<BTreeMap<String, String>> {
-    let result = call(&["workspace", "list"])?;
-    let mut mirrored = BTreeMap::new();
-    for workspace in array(&result["workspaces"]) {
-        let tokens = &workspace["tokens"];
-        if tokens["rex_server"] == server
-            && let Some(session) = tokens["rex_session"].as_str()
-        {
-            mirrored.insert(
-                session.to_owned(),
-                field(workspace, "workspace_id")?.to_owned(),
-            );
-        }
-    }
-    Ok(mirrored)
+fn workspace_for(state: &Snapshot, session: &str) -> Option<String> {
+    state
+        .iter()
+        .find(|(_, workspace)| workspace.session.as_deref() == Some(session))
+        .map(|(id, _)| id.clone())
 }
 
-fn reconcile(server: &str, session: &str, name: &str, view: &Value, focus: bool) -> Result<()> {
+fn reconcile(
+    state: &mut Snapshot,
+    server: &str,
+    session: &str,
+    name: &str,
+    view: &Value,
+    focus: bool,
+) -> Result<()> {
     ensure!(
         view["session_id"] == session
             && matches!(view.get("windows"), Some(Value::Array(_) | Value::Null)),
@@ -347,24 +351,23 @@ fn reconcile(server: &str, session: &str, name: &str, view: &Value, focus: bool)
         }
     }
     ensure!(!focus || !windows.is_empty(), "session has no tiled blocks");
-    let existing = workspaces(server)?;
+    let label = view["label"].as_str().unwrap_or(session);
+    let label = if name == "local" {
+        label.to_owned()
+    } else {
+        format!("{name}: {label}")
+    };
     let created;
-    let (workspace, mut first, mut tabs) = if let Some(workspace) = existing.get(session) {
-        (
-            workspace.as_str(),
-            None,
-            herdr::mirrored_tabs(workspace, server, session)?,
-        )
+    let (id, mut first) = if let Some(id) = workspace_for(state, session) {
+        if state[&id].label != label {
+            call(&["workspace", "rename", &id, &label])?;
+            state.get_mut(&id).unwrap().label = label;
+        }
+        (id, None)
     } else {
         if windows.is_empty() {
             return Ok(());
         }
-        let label = view["label"].as_str().unwrap_or(session);
-        let label = if name == "local" {
-            label.to_owned()
-        } else {
-            format!("{name}: {label}")
-        };
         created = call(&[
             "workspace",
             "create",
@@ -373,19 +376,24 @@ fn reconcile(server: &str, session: &str, name: &str, view: &Value, focus: bool)
             if focus { "--focus" } else { "--no-focus" },
         ])?;
         let workspace = field(&created["workspace"], "workspace_id")?;
-        call(&[
-            "workspace",
-            "report-metadata",
-            workspace,
-            "--source",
-            "herdr-rex",
-            "--token",
-            &format!("rex_server={server}"),
-            "--token",
-            &format!("rex_session={session}"),
-        ])?;
-        (workspace, Some(&created), Default::default())
+        herdr::report_workspace(workspace, server, session)?;
+        state.insert(
+            workspace.into(),
+            Workspace {
+                label,
+                session: Some(session.into()),
+                ..Default::default()
+            },
+        );
+        (workspace.into(), Some(&created))
     };
+    let workspace = id.as_str();
+    let current = &mut state.get_mut(workspace).unwrap().tabs;
+    let mut tabs: BTreeMap<_, _> = current
+        .iter()
+        .filter(|(_, tab)| !tab.panes.is_empty() && tab.native.is_empty())
+        .map(|(id, tab)| (id.clone(), tab.panes.clone()))
+        .collect();
     let mut active = None;
     for (window, layout) in windows {
         let mut blocks = BTreeSet::new();
@@ -398,12 +406,20 @@ fn reconcile(server: &str, session: &str, name: &str, view: &Value, focus: bool)
         };
         let mut leaves = Vec::new();
         let mut steps = Vec::new();
+        let label = window["label"]
+            .as_str()
+            .unwrap_or(field(window, "window_id")?);
         if let Some((id, panes)) = tabs
             .iter()
             .filter(|(_, panes)| panes.keys().all(|block| blocks.contains(block)))
             .max_by_key(|(_, panes)| panes.len())
             && (panes.len() == blocks.len() || layout.plan(panes, &mut steps).is_some())
         {
+            let tab = current.get_mut(id).unwrap();
+            if tab.label != label {
+                call(&["tab", "rename", id, label])?;
+                tab.label = label.into();
+            }
             for (anchor, split) in steps {
                 let pane = split.add_after(&panes[anchor], focused)?;
                 split.after.tile(pane, focused, &mut leaves)?;
@@ -413,6 +429,7 @@ fn reconcile(server: &str, session: &str, name: &str, view: &Value, focus: bool)
                 if !focus {
                     eprintln!("{session}: added pane for {block}");
                 }
+                tab.panes.insert(block, pane);
             }
             let id = id.clone();
             tabs.remove(&id);
@@ -421,9 +438,6 @@ fn reconcile(server: &str, session: &str, name: &str, view: &Value, focus: bool)
             }
             continue;
         }
-        let label = window["label"]
-            .as_str()
-            .unwrap_or(field(window, "window_id")?);
         let tab;
         let root = if let Some(created) = first.take() {
             call(&["tab", "rename", field(&created["tab"], "tab_id")?, label])?;
@@ -437,8 +451,11 @@ fn reconcile(server: &str, session: &str, name: &str, view: &Value, focus: bool)
             active = Some(id.to_owned());
         }
         layout.tile(field(root, "pane_id")?.into(), focused, &mut leaves)?;
+        let tab = current.entry(id.into()).or_default();
+        tab.label = label.into();
         for (pane, block) in leaves {
             herdr::launch(&pane, server, session, &block)?;
+            tab.panes.insert(block, pane);
         }
         if !focus {
             eprintln!("{session}: created tab {id} in {workspace}");
@@ -452,6 +469,7 @@ fn reconcile(server: &str, session: &str, name: &str, view: &Value, focus: bool)
     }
     for old in tabs.keys() {
         call(&["tab", "close", old])?;
+        current.remove(old);
         if !focus {
             eprintln!("{session}: closed tab {old}");
         }
@@ -506,14 +524,300 @@ fn log_error(context: &str, error: &anyhow::Error) {
     );
 }
 
-pub async fn watch(server: NamedServer) -> Result<()> {
+fn new_block(result: &Value) -> Result<&str> {
+    result["block_ids"][0]
+        .as_str()
+        .context("missing new block ID")
+}
+
+fn adopt_pane(tab: &mut Tab, pane: &str, server: &str, session: &str, block: &str) -> Result<()> {
+    herdr::launch(pane, server, session, block)?;
+    tab.native.remove(pane);
+    tab.panes.insert(block.into(), pane.into());
+    eprintln!("{session}: adopted {pane} as {block}");
+    Ok(())
+}
+
+async fn adopt_workspace(rex: &mut Control, id: &str, workspace: &mut Workspace) -> Result<()> {
+    let (tab_id, tab) = workspace
+        .tabs
+        .iter_mut()
+        .next()
+        .context("workspace has no tab")?;
+    let layout = herdr::Layout::export(tab_id)?;
+    let (pane, cwd) = layout.root();
+    ensure!(tab.native.contains(pane), "workspace root changed");
+    let result = rex
+        .call(
+            "session.create",
+            json!({"label":workspace.label,
+        "initial_windows":[{"window_label":tab.label,"layout":shell(cwd)}]}),
+        )
+        .await?;
+    let session = field(&result, "session_id")?;
+    let block = new_block(&result["initial_windows"][0])?;
+    let server = rex.server.address();
+    let launch = herdr::report_workspace(id, &server, session)
+        .and_then(|()| adopt_pane(tab, pane, &server, session, block));
+    if let Err(error) = launch {
+        rex.call("session.destroy", json!({"session_id":session}))
+            .await?;
+        return Err(error);
+    }
+    workspace.session = Some(session.into());
+    Ok(())
+}
+
+async fn adopt_tab(
+    rex: &mut Control,
+    session: &str,
+    id: &str,
+    tab: &mut Tab,
+    old: Option<&Tab>,
+) -> Result<()> {
+    let fresh: BTreeSet<_> = tab
+        .native
+        .iter()
+        .filter(|pane| !old.is_some_and(|tab| tab.native.contains(*pane)))
+        .cloned()
+        .collect();
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let layout = herdr::Layout::export(id)?;
+    let server = rex.server.address();
+    let (root, cwd) = layout.root();
+    if old.is_none() && tab.panes.is_empty() && fresh.contains(root) {
+        let result = rex
+            .call(
+                "session.new_window",
+                json!({"session_id":session,"window_label":tab.label,"layout":shell(cwd)}),
+            )
+            .await?;
+        if let Err(error) = adopt_pane(tab, root, &server, session, new_block(&result)?) {
+            rex.call(
+                "session.close_window",
+                json!({"session_id":session,"window_id":field(&result,"window_id")?}),
+            )
+            .await?;
+            return Err(error);
+        }
+    }
+    let mut steps = Vec::new();
+    layout.splits(&mut steps);
+    for step in steps {
+        if !fresh.contains(step.pane) {
+            continue;
+        }
+        let Some((anchor, _)) = tab.panes.iter().find(|(_, pane)| *pane == step.anchor) else {
+            continue;
+        };
+        let result = rex.call("session.new_split", json!({"session_id":session,"anchor_id":anchor,
+            "direction":step.direction,"side":"after","ratio":step.ratio,"layout":shell(step.cwd),"focus":true})).await?;
+        let block = new_block(&result)?;
+        if let Err(error) = adopt_pane(tab, step.pane, &server, session, block) {
+            rex.call(
+                "block.close",
+                json!({"session_id":session,"block_id":block}),
+            )
+            .await?;
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn window_blocks(window: &Value) -> impl Iterator<Item = &str> {
+    array(&window["layers"])
+        .iter()
+        .filter(|layer| layer["kind"] == "tiled")
+        .flat_map(|layer| array(&layer["blocks"]))
+        .filter_map(|block| block["block_id"].as_str())
+}
+
+fn closed_blocks<'a>(
+    old: &Tab,
+    current: &Workspace,
+    closed: &BTreeSet<String>,
+    whole_tab: bool,
+    window: &'a Value,
+) -> Vec<&'a str> {
+    window_blocks(window)
+        .filter(|block| {
+            old.panes
+                .get(*block)
+                .is_some_and(|pane| whole_tab || closed.contains(pane))
+                && !current
+                    .tabs
+                    .values()
+                    .any(|tab| tab.panes.contains_key(*block))
+        })
+        .collect()
+}
+
+async fn edit_session(
+    rex: &mut Control,
+    name: &str,
+    id: &str,
+    old: &Workspace,
+    current: Option<&Workspace>,
+    changes: &Changes,
+) -> Result<()> {
+    let Some(session) = old.session.as_deref() else {
+        return Ok(());
+    };
+    if current.is_none() && !changes.closed.contains(id) {
+        return Ok(());
+    }
+    let Some(view) = rex.live_view(session).await? else {
+        return Ok(());
+    };
+    let Some(workspace) = current else {
+        rex.call(
+            "session.destroy",
+            json!({"session_id":session,"undoable":false}),
+        )
+        .await?;
+        eprintln!("{session}: destroyed session");
+        return Ok(());
+    };
+    if workspace.label != old.label {
+        let label = if name == "local" {
+            &workspace.label
+        } else {
+            workspace
+                .label
+                .strip_prefix(&format!("{name}: "))
+                .unwrap_or(&workspace.label)
+        };
+        if view["label"] != label {
+            rex.call(
+                "session.set_label",
+                json!({"session_id":session,"label":label}),
+            )
+            .await?;
+        }
+    }
+    for (id, tab) in &old.tabs {
+        let present = workspace.tabs.get(id);
+        let whole_tab = present.is_none() && changes.closed.contains(id);
+        if present == Some(tab) {
+            continue;
+        }
+        for window in array(&view["windows"]) {
+            if !window_blocks(window).any(|block| tab.panes.contains_key(block)) {
+                continue;
+            }
+            let window_id = field(window, "window_id")?;
+            if let Some(now) = present
+                && now.label != tab.label
+                && window["label"] != now.label
+            {
+                rex.call(
+                    "session.set_window_label",
+                    json!({"session_id":session,"window_id":window_id,"label":now.label}),
+                )
+                .await?;
+            }
+            let closed = closed_blocks(tab, workspace, &changes.closed, whole_tab, window);
+            if closed.is_empty() {
+                continue;
+            }
+            if whole_tab && closed.len() == window_blocks(window).count() {
+                rex.call(
+                    "session.close_window",
+                    json!({"session_id":session,"window_id":window_id}),
+                )
+                .await?;
+                eprintln!("{session}: closed window {window_id}");
+            } else {
+                for block in closed {
+                    rex.call(
+                        "block.close",
+                        json!({"session_id":session,"block_id":block}),
+                    )
+                    .await?;
+                    eprintln!("{session}: closed block {block}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn should_adopt(workspace: &Workspace, old: Option<&Workspace>, enabled: bool) -> bool {
+    enabled
+        && old.is_none()
+        && workspace.session.is_none()
+        && !workspace.foreign
+        && !workspace.tabs.is_empty()
+}
+
+async fn apply_herdr(
+    rex: &mut Control,
+    name: &str,
+    previous: &Snapshot,
+    state: &mut Snapshot,
+    changes: &Changes,
+    adopt: bool,
+) -> Result<()> {
+    for (id, old) in previous {
+        let Some(session) = old.session.as_deref() else {
+            continue;
+        };
+        let current = state.get(id);
+        if current == Some(old) || current.is_some_and(|workspace| workspace.session != old.session)
+        {
+            continue;
+        }
+        if let Err(error) = timeout(
+            RETRY_LIMIT,
+            edit_session(rex, name, id, old, current, changes),
+        )
+        .await?
+        {
+            log_error(session, &error);
+        }
+    }
+    for (id, workspace) in state {
+        let old = previous.get(id);
+        if should_adopt(workspace, old, adopt)
+            && let Err(error) = timeout(RETRY_LIMIT, adopt_workspace(rex, id, workspace)).await?
+        {
+            log_error(id, &error);
+        }
+        let Some(session) = workspace.session.as_deref() else {
+            continue;
+        };
+        for (tab_id, tab) in &mut workspace.tabs {
+            if !tab.native.is_empty()
+                && let Err(error) = timeout(
+                    RETRY_LIMIT,
+                    adopt_tab(
+                        rex,
+                        session,
+                        tab_id,
+                        tab,
+                        old.and_then(|old| old.tabs.get(tab_id)),
+                    ),
+                )
+                .await?
+            {
+                log_error(tab_id, &error);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn watch(server: NamedServer, adopt: bool) -> Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let retry = async {
         let mut delay = INITIAL_RETRY;
         loop {
             let started = Instant::now();
-            if let Err(error) = watch_connection(&server).await {
+            if let Err(error) = watch_connection(&server, adopt).await {
                 log_error(&server.name, &error);
             }
             if started.elapsed() >= RETRY_LIMIT {
@@ -530,9 +834,10 @@ pub async fn watch(server: NamedServer) -> Result<()> {
     }
 }
 
-async fn watch_connection(server: &NamedServer) -> Result<()> {
+async fn watch_connection(server: &NamedServer, adopt: bool) -> Result<()> {
     let address = server.server.address();
-    let mut existing = workspaces(&address)?;
+    let mut events = timeout(RETRY_LIMIT, herdr::Events::subscribe()).await??;
+    let mut state = herdr::snapshot(&address)?;
     let mut rex = timeout(RETRY_LIMIT, Control::open(server.server.clone())).await??;
     let snapshot = timeout(
         RETRY_LIMIT,
@@ -550,23 +855,29 @@ async fn watch_connection(server: &NamedServer) -> Result<()> {
     );
     for session in array(&snapshot["sessions"]) {
         let id = field(session, "session_id")?;
-        existing.remove(id);
         pending.0.insert(id.into(), (now, SessionChange::Reconcile));
     }
-    for session in existing.keys() {
-        pending.schedule(session, SessionChange::Destroy, now);
+    for session in state
+        .values()
+        .filter_map(|workspace| workspace.session.as_deref())
+    {
+        if !pending.0.contains_key(session) {
+            pending.schedule(session, SessionChange::Destroy, now);
+        }
     }
     eprintln!("{}: watching Rex sessions", server.name);
     let mut probe = now + RETRY_LIMIT;
+    let mut changes = Changes::default();
     loop {
-        let (session, change) = tokio::select! {
+        let ready = tokio::select! {
             biased;
-            _ = sleep_until(probe) => {
-                workspaces(&address)?;
-                probe = Instant::now() + RETRY_LIMIT;
+            message = events.next() => {
+                changes.record(&message?)?;
+                probe = probe.min(Instant::now() + Duration::from_millis(60));
                 continue;
             }
-            ready = pending.ready() => ready,
+            _ = sleep_until(probe) => None,
+            ready = pending.ready() => Some(ready),
             message = rex.event() => {
                 if let Some((session, change)) = session_change(&message?) {
                     pending.schedule(session, change, Instant::now());
@@ -574,26 +885,52 @@ async fn watch_connection(server: &NamedServer) -> Result<()> {
                 continue;
             }
         };
+        let mut current = herdr::snapshot(&address)?;
+        let deadline = Instant::now() + DEBOUNCE;
+        while changes.awaiting_close(&state, &current) {
+            let Ok(message) = tokio::time::timeout_at(deadline, events.next()).await else {
+                break;
+            };
+            changes.record(&message?)?;
+            current = herdr::snapshot(&address)?;
+        }
+        apply_herdr(
+            &mut rex,
+            &server.name,
+            &state,
+            &mut current,
+            &changes,
+            adopt,
+        )
+        .await?;
+        state = current;
+        changes = Changes::default();
+        probe = Instant::now() + RETRY_LIMIT;
+        let Some((session, change)) = ready else {
+            continue;
+        };
         let result = match change {
             SessionChange::Destroy => {
-                if let Some(workspace) = workspaces(&address)?.get(&session) {
-                    call(&["workspace", "close", workspace])
-                        .map(|_| eprintln!("{session}: closed workspace {workspace}"))
+                if let Some(workspace) = workspace_for(&state, &session) {
+                    call(&["workspace", "close", &workspace]).map(|_| {
+                        state.remove(&workspace);
+                        eprintln!("{session}: closed workspace {workspace}")
+                    })
                 } else {
                     Ok(())
                 }
             }
             SessionChange::Reconcile => {
-                let view = timeout(
-                    RETRY_LIMIT,
-                    rex.call("session.view", json!({"session_id":session})),
-                )
-                .await?;
-                view.and_then(|view| reconcile(&address, &session, &server.name, &view, false))
+                match timeout(RETRY_LIMIT, rex.live_view(&session)).await? {
+                    Ok(Some(view)) => {
+                        reconcile(&mut state, &address, &session, &server.name, &view, false)
+                    }
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                }
             }
         };
         if let Err(error) = result {
-            workspaces(&address)?;
             log_error(&session, &error);
         }
     }
@@ -670,15 +1007,46 @@ pub async fn change(pane: herdr::ActivePane, change: Change) -> Result<()> {
             (result, field(&tab["root_pane"], "pane_id")?.to_owned())
         }
     };
-    let block = created["block_ids"][0]
-        .as_str()
-        .context("missing new block ID")?;
+    let block = new_block(&created)?;
     herdr::launch(&target, &rex.server.address(), session, block)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adoption_excludes_startup_foreign_and_already_mirrored_workspaces() {
+        let mut workspace = Workspace::default();
+        workspace.tabs.insert("t1".into(), Tab::default());
+        assert!(!should_adopt(&workspace, None, false));
+        assert!(!should_adopt(&workspace, Some(&workspace), true));
+        assert!(should_adopt(&workspace, None, true));
+        workspace.foreign = true;
+        assert!(!should_adopt(&workspace, None, true));
+        workspace.foreign = false;
+        workspace.session = Some("mirrored".into());
+        assert!(!should_adopt(&workspace, None, true));
+    }
+
+    #[test]
+    fn tab_rebuilds_and_rex_side_closes_do_not_echo() {
+        let mut old = Tab::default();
+        old.panes.insert("live".into(), "p1".into());
+        old.panes.insert("gone".into(), "p2".into());
+        let window = json!({"layers":[{"kind":"tiled","blocks":[{"block_id":"live"}]}]});
+        let mut current = Workspace::default();
+        let mut closed = BTreeSet::from(["p2".into()]);
+        assert!(closed_blocks(&old, &current, &closed, false, &window).is_empty());
+        closed.insert("p1".into());
+        assert_eq!(
+            closed_blocks(&old, &current, &closed, false, &window),
+            ["live"]
+        );
+        let replacement = current.tabs.entry("new".into()).or_default();
+        replacement.panes.insert("live".into(), "p3".into());
+        assert!(closed_blocks(&old, &current, &closed, true, &window).is_empty());
+    }
 
     #[tokio::test]
     async fn changes_coalesce_per_session_and_destroy_cancels_pending_work() {
